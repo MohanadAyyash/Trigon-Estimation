@@ -114,6 +114,7 @@
         await boot();
       } catch (e) { msg.textContent = e.status === 401 ? t('bad_login') : e.message; }
     } },
+    h('img', { class: 'logo', src: '/brand/logo.svg', alt: 'Trigon' }),
     h('h1', null, t('app_title')),
     setupMode ? h('p', null, t('setup_intro')) : null,
     field(t('username'), u), field(t('password'), p), msg,
@@ -126,14 +127,24 @@
   function renderShell() {
     const nav = [['#/', t('nav_tenders')], ['#/costs', t('nav_costs')], ['#/library', t('nav_library')]];
     if (isAdmin()) nav.push(['#/settings', t('nav_settings')]);
+    // the ERP's shell: a light side menu (logo, who is signed in, links, footer); under 800px it is a drawer behind a top bar
+    const side = h('nav', { class: 'sidebar side' }), scrim = h('div', { class: 'scrim', id: 'scrim' });
+    const drawer = open => { side.classList.toggle('open', open); scrim.classList.toggle('on', open); };
+    scrim.addEventListener('click', () => drawer(false));
+    side.append(
+      h('div', { class: 'brand' }, h('img', { src: '/brand/logo.svg', alt: 'Trigon' }), h('div', { class: 'product' }, t('app_title')),
+        h('div', { class: 'who' }, me.username + ' · ' + roleLabel(me.role))),
+      h('div', { class: 'links' }, nav.map(([href, l]) => h('a', { href, 'data-nav': href, onclick: () => drawer(false) }, l))),
+      h('div', { class: 'foot' }, langButton(),
+        h('button', { class: 'secondary', onclick: async () => { try { await api('POST', 'logout'); } catch (e) { /* signed out anyway */ } me = null; boot(); } }, t('logout'))));
     $('#root').replaceChildren(
-      h('header', { class: 'topbar' }, h('strong', null, t('app_title')), h('span', { class: 'spacer' }),
-        h('span', { class: 'who' }, me.username + ' · ' + roleLabel(me.role)), langButton(),
-        h('button', { class: 'secondary', onclick: async () => { try { await api('POST', 'logout'); } catch (e) { /* signed out anyway */ } me = null; boot(); } }, t('logout'))),
-      h('div', { id: 'sync-banner' }),
-      h('div', { class: 'layout' },
-        h('nav', { class: 'sidebar' }, nav.map(([href, l]) => h('a', { href, 'data-nav': href }, l))),
-        h('main', null, h('div', { id: 'flash' }), h('div', { id: 'main' }))));
+      h('header', { class: 'topbar' },
+        h('button', { type: 'button', id: 'menu', class: 'link', 'aria-label': t('menu'), onclick: () => drawer(!side.classList.contains('open')) },
+          h('span', { class: 'burger', 'aria-hidden': 'true' }, h('i'), h('i'), h('i'))),
+        h('img', { src: '/brand/logo.svg', alt: 'Trigon' })),
+      scrim,
+      h('div', { class: 'layout shell' }, side,
+        h('main', null, h('div', { id: 'sync-banner' }), h('div', { id: 'flash' }), h('div', { id: 'main' }))));
   }
 
   async function syncBanner() {

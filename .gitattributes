@@ -1,3 +1,6 @@
 *.bat text eol=crlf
 # vendored files are kept byte for byte (their sha256 is checked); never convert their line endings
 public/vendor/** -text
+# brand fonts and logos are copied byte for byte from Trigon ERP
+public/fonts/** -text
+public/brand/** -text

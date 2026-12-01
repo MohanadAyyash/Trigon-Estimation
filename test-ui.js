@@ -61,6 +61,17 @@ server.listen(0, async () => {
       assert.strictEqual(r.status, 200, f); assert.match(r.headers.get('content-type') || '', /^text\/javascript/, f + ' content type');
       assert.ok(html.includes('src="' + f + '"'), 'index.html loads ' + f);
     }
+    // the ERP design: brand fonts (offline, every face fonts.css names is vendored) and the logo, with their content types
+    assert.ok(html.includes('href="/fonts/fonts.css"'), 'index.html loads the brand fonts');
+    const fontsCss = await (await fetch(origin + '/fonts/fonts.css')).text();
+    const faces = [...new Set([...fontsCss.matchAll(/url\(([^)]+)\)/g)].map(m => m[1]))];
+    assert.ok(faces.length >= 8, 'fonts.css names the font files');
+    for (const f of [...faces.map(x => '/fonts/' + x), '/brand/logo.svg', '/brand/mark.svg', '/fonts/OFL.txt']) {
+      const r = await fetch(origin + f);
+      assert.strictEqual(r.status, 200, f);
+      const want = f.endsWith('.woff2') ? /^font\/woff2/ : f.endsWith('.svg') ? /^image\/svg\+xml/ : /^text\/plain/;
+      assert.match(r.headers.get('content-type') || '', want, f + ' content type');
+    }
 
     let pw = null;
     try { pw = require('playwright'); } catch (e) { console.log('ui: playwright not installed, browser smoke skipped'); }
@@ -108,6 +119,9 @@ server.listen(0, async () => {
     await page.click('#login-submit');
     await page.waitForSelector('#page-home');
     assert.strictEqual(await page.evaluate(() => document.dir), 'ltr');
+    // ERP shell on a computer: the side menu with the logo, no phone menu button
+    assert.ok(await page.isVisible('nav.sidebar') && !(await page.isVisible('#menu')), 'side menu shown, phone menu button hidden');
+    assert.ok(await page.$eval('nav.sidebar .brand img', i => i.complete && i.naturalWidth > 0), 'logo loaded in the side menu');
     const banner = await page.textContent('#sync-banner .banner-red');
     assert.ok(banner && /\d{4}-\d{2}-\d{2}/.test(banner), 'red sync banner shows the last good sync time: ' + banner);
 
