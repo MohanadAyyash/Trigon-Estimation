@@ -21,6 +21,19 @@ Manual measuring and the existing layer / block / selection tools stay as they a
 
 **Owner request (2026-12-01):** "Can the app pick the items from the legend, find them on the drawing and give their quantities automatically, with the manual option of course?" Answered: DXF first (this batch). Vector PDF and assisted symbol search on scans are later batches.
 
+**What a real owner drawing showed (2026-12-01; the file stays out of the repo, only general facts noted here):**
+- **Size and structure:** a large ASCII DXF of tens of MB, ~28k top-level entities, hundreds of layers, over a thousand blocks, bound xrefs (layer names like `PROJECT$0$XREF SITE PLAN$0$PAVING TYPE 02`), and `$INSUNITS` that does not match the real unit.
+- **No legend in the DXF at all:** no legend box and no "LEGEND" text anywhere. The legend lives on the printed sheet.
+- **The meaning is in the layer names and hatch patterns instead:** paving types, interlock (ANSI37 / DOTS / BRSTONE hatches), upstand / flush / heel / lay-on-back curbs, planting, and footpath paving (AR-HBONE).
+
+So the same "legend rows" must come from **three sources**, all producing the same preview rows, matching and save:
+- **(a) Legend box:** for drawings that have a legend.
+- **(b) Pick a sample:** click one element on the drawing (hatch / line / block) and it becomes a row; the label comes from its layer name.
+- **(c) Catalogue:** the app groups the whole drawing by signature into rows, labelled from the layer name.
+  - For a bound-xref name `A$0$B$0$C`, the label is the last segment, and the full name shows on hover.
+  - Text-only, empty and zero-quantity groups are hidden by default.
+  - The user ticks the rows to keep.
+
 **Architecture:**
 - **Parser (worker):** keeps per entity:
   - `color`: the resolved ACI or true colour; BYLAYER resolves to the layer colour, BYBLOCK to the insert's;
@@ -31,6 +44,9 @@ Manual measuring and the existing layer / block / selection tools stay as they a
   - (a) pairs the texts and samples inside the legend box into rows;
   - (b) gives each sample a **signature**;
   - (c) finds every entity outside the legend box (and outside any excluded boxes) whose signature matches.
+- **Sources (b) and (c)** are in the same `legend.js`:
+  - `sampleRow(flat, handle)` builds one row from an element;
+  - `catalogue(flat, opts)` groups the whole drawing by signature and returns rows sorted by quantity.
 - **Pure module `lib/takeoff/match.js`:** suggests rows by name. It is Arabic / English aware: diacritics, alef forms, ta marbuta, the article, plurals of common words, digits. It also checks unit compatibility.
 - **Server:** runs the search in the existing worker queue, reading the cache file, never on the main thread. Totals go through the existing `selectionTotals`, so legend quantities equal what a manual selection of the same entities gives.
 - **Save:** creates one `dxf_selection` measurement per accepted legend line, in one transaction, guarded by `expect` (R18 pattern).
@@ -116,7 +132,13 @@ Manual measuring and the existing layer / block / selection tools stay as they a
   - Exact comparison on the signature fields.
   - The legend's own samples are excluded by rect.
   - A block signature matches top-level inserts, and nested ones only with `nested: true`.
-- **`POST /api/drawings/:id/legend/preview { rect, exclude: [rects], overrides: { [rowId]: { signature?, metric?, nested? } } }`**
+- **`sampleRow(flat, handle)` and `catalogue(flat, { exclude, minQty })`**, as in the architecture.
+  - Catalogue signatures:
+    - hatches by pattern + colour + layer;
+    - closed shapes and open lines by layer + linetype + colour;
+    - blocks by name.
+  - Rows from (b) and (c) carry `source: 'sample' | 'catalogue'`, and their label is the layer's last `$0$` segment (blocks: the block name's last segment).
+- **`POST /api/drawings/:id/legend/preview { source: 'box'|'sample'|'catalogue', rect?, handle?, exclude: [rects], overrides: { [rowId]: { signature?, metric?, nested? } } }`**
   - Readable by every role.
   - Runs in the worker queue on the cache file.
   - Returns rows with `handles_count`, `qty`/`qty_unit` (via `selectionTotals` and the drawing units), `flags` (incomplete / approx / duplicate-within / mixed blocks: the existing selection gates), and a `handles_sha` (sha256 of the sorted handles).
@@ -130,6 +152,8 @@ Manual measuring and the existing layer / block / selection tools stay as they a
   - text without a sample, and a sample without text;
   - Arabic legend text;
   - a missing-units drawing → 409;
+  - a sample pick on a hatch / a line / a block → one row;
+  - the catalogue over a fixture with bound-xref layer names `X$0$Y$0$PAVING TYPE 01` → rows labelled `PAVING TYPE 01`, sorted by quantity, with text-only layers hidden;
   - preview quantity === the existing selection measurement over the same handles.
 - **Commit:** `feat(takeoff): read the legend, match its samples on the drawing (preview)`.
 
@@ -137,6 +161,7 @@ Manual measuring and the existing layer / block / selection tools stay as they a
 
 **Files:** `lib/takeoff/match.js` (pure, UMD for the browser), `test-takeoff.js`.
 
+- **Labels:** strip bound-xref prefixes (the last `$0$` segment) and CAD noise (`LA-`, `CT-`, `A-`, `L-` prefixes, `HATCH`, `HTCH`), but keep the original for display.
 - **`suggestRows(label, rows, metric)`** returns the top 3 rows with a score.
 - **Normalisation:**
   - Arabic: strip tashkeel and tatweel; أ/إ/آ → ا, ة → ه, ى → ي; drop a leading «ال»; light plural / feminine stripping (ات, ين).
@@ -175,7 +200,12 @@ Manual measuring and the existing layer / block / selection tools stay as they a
 
 **Files:** `public/app.js`, `public/viewer/canvas.js` (highlight sets, reuse export/highlight code), `public/i18n.js`, `public/style.css`, `test-ui.js`.
 
-- **New tool in the DXF viewer: "Read legend" («قراءة الليجند»).** Drag a box around the legend. Optional "Exclude area" boxes.
+- **New panel in the DXF viewer: "Quantities by legend" («كميات حسب الليجند»)**, with three ways in:
+  - **Read legend box:** drag a box around the legend.
+  - **Pick a sample:** click an element.
+  - **Catalogue of this drawing:** lists all groups.
+
+  Optional "Exclude area" boxes.
 - **Panel: one line per legend row**, showing:
   - an include checkbox;
   - the legend text (editable label);
