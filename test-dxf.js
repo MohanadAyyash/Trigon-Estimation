@@ -77,7 +77,8 @@ assert.strictEqual(parseDxf(dxf([...sec('HEADER', [[9, '$INSUNITS'], [70, 6], [9
 assert.strictEqual(parseDxf(dxf([...sec('HEADER', [[9, '$ACADVER'], [1, 'AC1027']])])).header.acadver, 'AC1027');
 assert.deepStrictEqual(clean.layers.map(l => l.name), ['WALLS', '0']);
 const lf = parseDxf(dxf(tables([layerRec('0'), layerRec('OFF', -3), layerRec('FRZ', 5, 1)])));
-assert.deepStrictEqual(lf.layers, [{ name: '0', color: 7, off: false, frozen: false }, { name: 'OFF', color: -3, off: true, frozen: false }, { name: 'FRZ', color: 5, off: false, frozen: true }]);
+const LT = { linetype: 'CONTINUOUS', rgb: null };
+assert.deepStrictEqual(lf.layers, [{ name: '0', color: 7, off: false, frozen: false, ...LT }, { name: 'OFF', color: -3, off: true, frozen: false, ...LT }, { name: 'FRZ', color: 5, off: false, frozen: true, ...LT }]);
 
 // paper space, ignored, handles
 const misc = parseDxf(dxf([...sec('ENTITIES', [...line('A', '0', 0, 0, 1, 1), ...line('B', '0', 0, 0, 2, 2, [[67, 1]]), [0, 'DIMENSION'], [5, 'D'], [8, '0'], [0, 'LINE'], [8, '0'], [10, 0], [20, 0], [11, 1], [21, 1]]), ...eof]));
@@ -234,7 +235,8 @@ const ee = fl(ents(hatch('H8', [[[92, 1], [93, 1], [72, 3], [10, 0], [20, 0], [1
 near(ee.area, 2 * Math.PI);
 // an edge loop that does not close is excluded with a warning, never measured
 const gapDoc = parseDxf(dxf(ents(hatch('HG', [[[92, 1], [93, 2], [72, 1], [10, 0], [20, 0], [11, 1], [21, 0], [72, 1], [10, 5], [20, 5], [11, 0], [21, 1], [97, 0]]]))));
-const dropOf = (h, layer, type) => ({ handle: h, layer, type, kind: 'dropped', length: 0, area: null, block: null, depth: 0, count: 1, approx: false, bbox: null, geomKey: null });
+const dropOf = (h, layer, type) => ({ handle: h, layer, type, kind: 'dropped', length: 0, area: null, block: null, depth: 0, count: 1, approx: false, bbox: null, geomKey: null,
+  color: 'aci:7', linetype: 'CONTINUOUS', pattern: type === 'HATCH' ? 'SOLID' : null, text: null });
 assert.deepStrictEqual(flatten(gapDoc), [dropOf('HG', 'H', 'HATCH')]);
 assert.ok(gapDoc.warnings.some(w => w.code === 'hatch_open_loop' && w.detail === 'HG'));
 
@@ -481,7 +483,8 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
   // a nonplanar INSERT: its own layer gets the drop (counted per instance), the block is not counted and its content not measured
   const npi = parseDxf(dxf([...sec('BLOCKS', B1), ...ents(insert('NI', 'B1', 'MH', [[70, 2], [71, 1], [44, 5], [210, 1], [220, 0], [230, 0]]))]));
   const npf = flatten(npi);
-  assert.deepStrictEqual(npf, [{ handle: 'NI', layer: 'MH', type: 'INSERT', kind: 'dropped', length: 0, area: null, block: 'B1', depth: 0, count: 2, approx: false, bbox: null, geomKey: null }]);
+  assert.deepStrictEqual(npf, [{ handle: 'NI', layer: 'MH', type: 'INSERT', kind: 'dropped', length: 0, area: null, block: 'B1', depth: 0, count: 2, approx: false, bbox: null, geomKey: null,
+    color: 'aci:7', linetype: 'CONTINUOUS', pattern: null, text: null }]);
   assert.ok(warned(npi, 'nonplanar', 'NI'));
   const npt = byL(layerTable(npf, npi.layers, 'm'), 'MH');
   assert.strictEqual(npt.dropped, 2); assert.deepStrictEqual(npt.blocks, []);
@@ -503,6 +506,143 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
   // attributes after an INSERT are annotation too
   const att = parseDxf(dxf([...sec('BLOCKS', block('BA', [])), ...ents([...insert('IA', 'BA', 'MH', [[66, 1]]), [0, 'ATTRIB'], [5, 'AT'], [8, 'MH'], [0, 'SEQEND'], [5, 'SQ'], [8, 'MH']])]));
   assert.strictEqual(byL(layerTable(flatten(att), att.layers, 'm'), 'MH').dropped, 0, 'ATTRIB is not a shape');
+}
+
+// ---- batch 5 Task 1: colour, linetype, hatch pattern and text per entity (parser v7) ----
+{
+  const { buildRender } = require('./lib/dxf/render.js');
+  const crypto = require('crypto');
+  const digest = v => crypto.createHash('sha256').update(typeof v === 'string' || Buffer.isBuffer(v) ? v : JSON.stringify(v)).digest('hex').slice(0, 16);
+  const OLD_KEYS = ['handle', 'layer', 'type', 'kind', 'length', 'area', 'block', 'depth', 'count', 'approx', 'bbox', 'geomKey'];
+  const pick = f => f.map(e => OLD_KEYS.map(k => e[k]));
+  const lay5 = (name, color, lt = 'CONTINUOUS', extra = []) => [[0, 'LAYER'], [2, name], [70, 0], [62, color], [6, lt], ...extra];
+  const at = (x, y) => [[10, x], [20, y]];
+  // INNER: BYLAYER on layer 0, BYBLOCK on layer 0, BYLAYER on its own layer, BYBLOCK on its own layer
+  const INNER = block('INNER', [...line('L0', '0', 0, 0, 1, 0), ...line('LB', '0', 0, 1, 1, 1, [[62, 0], [6, 'ByBlock']]),
+    ...line('LO', 'BLUE', 0, 2, 1, 2), ...line('LBO', 'BLUE', 0, 3, 1, 3, [[62, 0]])]);
+  // OUTER: INNER once BYBLOCK, once BYLAYER (both on layer 0)
+  const OUTER = block('OUTER', [...insert('II', 'INNER', '0', [[62, 0], [6, 'BYBLOCK']]), ...insert('IJ', 'INNER', '0', [[62, 256], [10, 10], [20, 0]])]);
+  const colourDoc = [...tables([lay5('0', 7), lay5('RED', 1), lay5('BLUE', 5, 'Dashed'), lay5('OFFL', -3, 'HIDDEN'), lay5('TC', 1, 'CONTINUOUS', [[420, 0x00ff00]])]),
+    ...sec('BLOCKS', [...INNER, ...OUTER]),
+    ...ents([...line('A', 'RED', 0, 0, 1, 0), ...line('B', 'RED', 0, 1, 1, 1, [[62, 3]]), ...line('C', 'RED', 0, 2, 1, 2, [[62, 256]]),
+      ...line('D', 'RED', 0, 3, 1, 3, [[62, 5], [420, 0x123456]]), ...line('E', 'OFFL', 0, 4, 1, 4), ...line('F', 'RED', 0, 5, 1, 5, [[62, 0], [6, 'BYBLOCK']]),
+      ...line('G', 'NOTABLE', 0, 6, 1, 6), ...line('H', 'RED', 0, 7, 1, 7, [[6, ' hidden ']]), ...line('J', 'BLUE', 0, 8, 1, 8, [[6, 'BYLAYER']]),
+      ...line('K', 'TC', 0, 9, 1, 9), ...line('W', 'RED', 0, 10, 1, 10, [[420, 16777215]]),
+      ...insert('TO', 'OUTER', 'RED', [[62, 4], [6, 'DashDot'], [10, 100]]), ...insert('TP', 'OUTER', 'BLUE', [[62, 0], [420, 0xff8000], [10, 200]]),
+      ...insert('TQ', 'OUTER', 'BLUE', [[62, 0], [6, 'BYBLOCK'], [10, 300]]),
+      ...hatch('HA', [hpoly(sq(0, 20, 10))], 0, 'RED').map(p => (p[0] === 2 ? [2, ' ansi37'] : p)), ...hatch('HS', [hpoly(sq(20, 20, 10))], 0, 'BLUE'),
+      [0, 'MLINE'], [5, 'ML'], [8, 'BLUE']])];
+  // the existing fixtures of this file, plus the one above (colour never changes a geomKey or a number)
+  const legacy = [
+    colourDoc,
+    ents(line('L1', 'A', 0, 0, 3, 4)), ents(lwp('S', sq(0, 0, 10), true)), ents(lwp('B', [[0, 0, 1], [2, 0]], false)),
+    ents([[0, 'CIRCLE'], [5, 'CI'], [8, '0'], [10, 1], [20, 1], [40, 2], [0, 'ARC'], [5, 'AR'], [8, '0'], [10, 0], [20, 0], [40, 1], [50, 0], [51, 90]]),
+    ents([[0, 'ELLIPSE'], [5, 'E'], [8, '0'], [10, 0], [20, 0], [11, 2], [21, 0], [40, 0.5], [41, 0], [42, 2 * Math.PI]]),
+    [...sec('BLOCKS', B1), ...ents(insert('I1', 'B1', 'KERB', [[41, 2], [42, 2]]))],
+    [...sec('BLOCKS', [...B1, ...block('B2', insert('I0', 'B1', '0'))]), ...ents(insert('I2', 'B2', 'KERB'))],
+    [...sec('BLOCKS', B1), ...ents(insert('M1', 'B1', 'KERB', [[70, 3], [71, 2], [44, 10], [45, 5]]))],
+    [...sec('BLOCKS', block('BC', [[0, 'CIRCLE'], [5, 'C1'], [8, '0'], [10, 0], [20, 0], [40, 1]])), ...ents(insert('NU', 'BC', 'X', [[41, 2], [42, 1]]))],
+    ents([[0, 'SPLINE'], [5, 'S2'], [8, '0'], [70, 8], [71, 2], [72, 6], [73, 3], ...[0, 0, 0, 1, 1, 1].map(k => [40, k]), [10, 0], [20, 0], [10, 1], [20, 1], [10, 2], [20, 0]]),
+    ents(hatch('H1', [hpoly(sq(0, 0, 10)), hlines(sq(4, 4, 2), 16)])), ents(hatch('H6', [quarter])),
+    ents([[0, 'TEXT'], [5, 'T1'], [8, 'TX'], [10, 1], [20, 2], [40, 1], [1, 'hello']]),
+    ents([[0, 'MTEXT'], [5, 'T2'], [8, 'TX'], [10, 1], [20, 2], [3, '{\\fArial|b0;Pav'], [1, 'ing\\PType 02}']]),
+    ents([...lwp('ML', sq(1, 0, 2), true), [210, 0], [220, 0], [230, -1]]),
+  ];
+  const flats = legacy.map(p => flatten(parseDxf(dxf(p))));
+  const renders = legacy.map(p => { const d = parseDxf(dxf(p)); return buildRender(d, flatten(d, { withSegs: true })); });
+  // recorded with parser v6 (before colour, linetype, pattern and text were kept): the same geomKeys, quantities and display file
+  assert.strictEqual(digest(flats.map(pick)), 'f05b7ea7ea0477d0', 'geomKeys and every quantity identical to parser v6');
+  assert.strictEqual(digest(Buffer.concat(renders)), '04e732cdaed43905', 'display file byte for byte identical to parser v6');
+  assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 7);
+
+  // layer table: linetype (code 6, uppercase, default CONTINUOUS) and true colour (code 420)
+  const cd = parseDxf(dxf(colourDoc));
+  assert.deepStrictEqual(cd.layers.map(l => [l.name, l.color, l.linetype, l.rgb]),
+    [['0', 7, 'CONTINUOUS', null], ['RED', 1, 'CONTINUOUS', null], ['BLUE', 5, 'DASHED', null], ['OFFL', -3, 'HIDDEN', null], ['TC', 1, 'CONTINUOUS', '00FF00']]);
+  assert.deepStrictEqual(parseDxf(dxf(tables([[[0, 'LAYER'], [2, 'NOLT'], [70, 0], [62, 2]]]))).layers[0], { name: 'NOLT', color: 2, off: false, frozen: false, linetype: 'CONTINUOUS', rgb: null });
+
+  // resolution, as AutoCAD: BYLAYER -> the effective layer (layer 0 in a block takes the insert's layer); BYBLOCK -> the
+  // inserting INSERT's resolved value, recursively; BYBLOCK at the top level -> colour 7 / CONTINUOUS; true colour wins
+  const cf = flats[0], by = {};
+  for (const e of cf) by[e.handle] = [e.layer, e.color, e.linetype];
+  assert.deepStrictEqual(by, {
+    A: ['RED', 'aci:1', 'CONTINUOUS'], B: ['RED', 'aci:3', 'CONTINUOUS'], C: ['RED', 'aci:1', 'CONTINUOUS'], D: ['RED', 'rgb:123456', 'CONTINUOUS'],
+    E: ['OFFL', 'aci:3', 'HIDDEN'], F: ['RED', 'aci:7', 'CONTINUOUS'], G: ['NOTABLE', 'aci:7', 'CONTINUOUS'], H: ['RED', 'aci:1', 'HIDDEN'],
+    J: ['BLUE', 'aci:5', 'DASHED'], K: ['TC', 'rgb:00FF00', 'CONTINUOUS'], W: ['RED', 'rgb:FFFFFF', 'CONTINUOUS'],
+    TO: ['RED', 'aci:4', 'DASHDOT'],
+    'TO/II': ['RED', 'aci:4', 'DASHDOT'], 'TO/II/L0': ['RED', 'aci:1', 'CONTINUOUS'], 'TO/II/LB': ['RED', 'aci:4', 'DASHDOT'],
+    'TO/II/LO': ['BLUE', 'aci:5', 'DASHED'], 'TO/II/LBO': ['BLUE', 'aci:4', 'DASHED'],
+    'TO/IJ': ['RED', 'aci:1', 'CONTINUOUS'], 'TO/IJ/L0': ['RED', 'aci:1', 'CONTINUOUS'], 'TO/IJ/LB': ['RED', 'aci:1', 'CONTINUOUS'],
+    'TO/IJ/LO': ['BLUE', 'aci:5', 'DASHED'], 'TO/IJ/LBO': ['BLUE', 'aci:1', 'DASHED'],
+    TP: ['BLUE', 'rgb:FF8000', 'DASHED'],
+    'TP/II': ['BLUE', 'rgb:FF8000', 'DASHED'], 'TP/II/L0': ['BLUE', 'aci:5', 'DASHED'], 'TP/II/LB': ['BLUE', 'rgb:FF8000', 'DASHED'],
+    'TP/II/LO': ['BLUE', 'aci:5', 'DASHED'], 'TP/II/LBO': ['BLUE', 'rgb:FF8000', 'DASHED'],
+    'TP/IJ': ['BLUE', 'aci:5', 'DASHED'], 'TP/IJ/L0': ['BLUE', 'aci:5', 'DASHED'], 'TP/IJ/LB': ['BLUE', 'aci:5', 'DASHED'],
+    'TP/IJ/LO': ['BLUE', 'aci:5', 'DASHED'], 'TP/IJ/LBO': ['BLUE', 'aci:5', 'DASHED'],
+    TQ: ['BLUE', 'aci:7', 'CONTINUOUS'],
+    'TQ/II': ['BLUE', 'aci:7', 'CONTINUOUS'], 'TQ/II/L0': ['BLUE', 'aci:5', 'DASHED'], 'TQ/II/LB': ['BLUE', 'aci:7', 'CONTINUOUS'],
+    'TQ/II/LO': ['BLUE', 'aci:5', 'DASHED'], 'TQ/II/LBO': ['BLUE', 'aci:7', 'DASHED'],
+    'TQ/IJ': ['BLUE', 'aci:5', 'DASHED'], 'TQ/IJ/L0': ['BLUE', 'aci:5', 'DASHED'], 'TQ/IJ/LB': ['BLUE', 'aci:5', 'DASHED'],
+    'TQ/IJ/LO': ['BLUE', 'aci:5', 'DASHED'], 'TQ/IJ/LBO': ['BLUE', 'aci:5', 'DASHED'],
+    HA: ['RED', 'aci:1', 'CONTINUOUS'], HS: ['BLUE', 'aci:5', 'DASHED'], ML: ['BLUE', 'aci:5', 'DASHED'],
+  });
+  // hatch pattern (code 2, uppercase); null for everything else. Text null for everything but TEXT / MTEXT
+  const hf = h => cf.find(e => e.handle === h);
+  assert.strictEqual(hf('HA').pattern, 'ANSI37'); assert.strictEqual(hf('HS').pattern, 'SOLID');
+  assert.ok(cf.filter(e => e.type !== 'HATCH').every(e => e.pattern === null && e.text === null), 'pattern and text null elsewhere');
+  assert.strictEqual(hf('ML').kind, 'dropped');
+  // a block nested two deep under a BYBLOCK chain: the innermost BYBLOCK reaches the top INSERT's value
+  const deep = fl([...sec('BLOCKS', [...block('D2', line('DL', '0', 0, 0, 1, 0, [[62, 0], [6, 'BYBLOCK']])), ...block('D1', insert('d1', 'D2', '0', [[62, 0], [6, 'BYBLOCK']])),
+    ...block('D0', insert('d0', 'D1', 'MID', [[62, 0], [6, 'BYBLOCK']]))]), ...ents(insert('DT', 'D0', 'TOP', [[420, 0x0a0b0c], [6, 'center']]))]);
+  assert.deepStrictEqual(deep.map(e => [e.handle, e.layer, e.color, e.linetype]), [['DT', 'TOP', 'rgb:0A0B0C', 'CENTER'], ['DT/d0', 'MID', 'rgb:0A0B0C', 'CENTER'],
+    ['DT/d0/d1', 'MID', 'rgb:0A0B0C', 'CENTER'], ['DT/d0/d1/DL', 'MID', 'rgb:0A0B0C', 'CENTER']]);
+  // a corrupt colour is an error, never a silent default
+  assert.throws(() => fl(ents(line('BC', '0', 0, 0, 1, 0, [[62, 'red']]))), /LINE BC/);
+  assert.throws(() => fl(ents(line('BT', '0', 0, 0, 1, 0, [[420, '']]))), /LINE BT/);
+
+  // text: MTEXT codes stripped, whitespace collapsed, at most 200 characters; TEXT keeps its backslashes
+  const txt = (type, codes) => fl(ents([[0, type], [5, 'TT'], [8, 'TX'], [10, 0], [20, 0], [40, 1], ...codes]))[0].text;
+  assert.strictEqual(txt('TEXT', [[1, '  hello   world ']]), 'hello world');
+  assert.strictEqual(txt('MTEXT', [[3, '{\\fArial|b0|i0|c0|p34;Pav'], [1, 'ing\\PType 02}']]), 'Paving Type 02');
+  assert.strictEqual(txt('MTEXT', [[1, '\\H2.5;\\C1;\\c255;Kerb\\~\\LA\\l \\Oover\\o %%c200 %%d %%p5 \\Xbelow']]), 'Kerb A over \u2300200 \u00b0 \u00b15 below');
+  assert.strictEqual(txt('MTEXT', [[1, '\\A1;\\T1.1;\\Q15;\\W0.8;\\pi-3,l3;{\\H0.7x;\\S1/2;} \\S3^ 4; \\S5#6; a\\\\b \\{c\\}']]), '1/2 3/ 4 5/6 a\\b {c}');
+  assert.strictEqual(txt('MTEXT', [[1, '{\\fTahoma|b1;\u0628\u0644\u0627\u0637\\P\u0623\u0631\u0635\u0641\u0629} 40\u00d740']]), '\u0628\u0644\u0627\u0637 \u0623\u0631\u0635\u0641\u0629 40\u00d740');
+  assert.strictEqual(txt('MTEXT', [[1, '\\U+0628\\U+0644\\U+0627\\U+0637 \\u+0031']]), '\u0628\u0644\u0627\u0637 1');
+  assert.strictEqual(txt('TEXT', [[1, '\\U+0628%%C1 C:\\dir\\P %%%']]), '\u0628\u23001 C:\\dir\\P %');
+  assert.strictEqual(txt('MTEXT', [[1, 'x'.repeat(150) + '\\P' + 'y'.repeat(150)]]), 'x'.repeat(150) + ' ' + 'y'.repeat(49));
+  assert.strictEqual(txt('MTEXT', [[1, 'a'.repeat(199) + '\u{1F600}']]).length, 199, 'never half a surrogate pair');
+  assert.strictEqual(txt('MTEXT', [[1, '\\P \\P']]), '');
+  // the cache (worker FLAT_KEYS) is checked with the worker below
+
+  // performance: a synthetic drawing shaped like a large owner drawing (bound-xref layer names, ~30k entities: lines,
+  // closed polylines, patterned hatches, BYBLOCK blocks, MTEXT)
+  {
+    const N = 6000, parts = ['0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER'];
+    const lname = i => 'PROJECT$0$XREF SITE PLAN$0$PAVING TYPE ' + String(i % 300).padStart(3, '0');
+    for (let i = 0; i < 300; i++) parts.push('0\nLAYER\n2\n' + lname(i) + '\n70\n0\n62\n' + (1 + i % 250) + '\n6\nCONTINUOUS');
+    parts.push('0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nKERB$0$UNIT\n70\n0\n10\n0\n20\n0');
+    parts.push('0\nLINE\n5\nb1\n8\n0\n62\n0\n6\nBYBLOCK\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n0\nLINE\n5\nb2\n8\n0\n10\n0\n20\n1\n30\n0\n11\n1\n21\n1\n31\n0\n0\nENDBLK');
+    parts.push('0\nENDSEC\n0\nSECTION\n2\nENTITIES');
+    for (let i = 0; i < N; i++) {
+      const L = lname(i), x = i * 3;
+      parts.push('0\nLINE\n5\nL' + i + '\n8\n' + L + '\n62\n' + (i % 7 ? 256 : 3) + '\n10\n' + x + '\n20\n0\n30\n0\n11\n' + (x + 2) + '\n21\n0\n31\n0');
+      parts.push('0\nLWPOLYLINE\n5\nP' + i + '\n8\n' + L + '\n90\n4\n70\n1\n10\n' + x + '\n20\n10\n10\n' + (x + 2) + '\n20\n10\n10\n' + (x + 2) + '\n20\n12\n10\n' + x + '\n20\n12');
+      parts.push('0\nHATCH\n5\nH' + i + '\n8\n' + L + '\n420\n' + (i * 4099 % 16777216) + '\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\n' + ['ANSI37', 'DOTS', 'BRSTONE', 'AR-HBONE'][i % 4] +
+        '\n70\n0\n71\n0\n91\n1\n92\n3\n72\n0\n73\n1\n93\n4\n10\n' + x + '\n20\n20\n10\n' + (x + 2) + '\n20\n20\n10\n' + (x + 2) + '\n20\n22\n10\n' + x + '\n20\n22\n97\n0\n75\n0\n76\n1\n98\n0');
+      parts.push('0\nINSERT\n5\nI' + i + '\n8\n' + L + '\n62\n' + (1 + i % 9) + '\n2\nKERB$0$UNIT\n10\n' + x + '\n20\n30');
+      parts.push('0\nMTEXT\n5\nT' + i + '\n8\n' + L + '\n10\n' + x + '\n20\n40\n1\n{\\fArial|b0;\\H2.5;PAVING\\PTYPE ' + (i % 12) + '}');
+    }
+    parts.push('0\nENDSEC\n0\nEOF\n');
+    const text = parts.join('\n'), t0 = performance.now();
+    const d = parseDxf(text), f = flatten(d);
+    const ms = performance.now() - t0;
+    console.log('perf 30k entities (colour, linetype, pattern, text) parse+flatten ms:', Math.round(ms));
+    assert.ok(ms < 15000, 'perf ' + ms);
+    assert.strictEqual(f.filter(e => e.depth === 0).length, 5 * N);
+    assert.strictEqual(f.find(e => e.handle === 'I7/b1').color, 'aci:8');
+    assert.strictEqual(f.find(e => e.handle === 'H5').pattern, 'DOTS');
+    assert.strictEqual(f.find(e => e.handle === 'T5').text, 'PAVING TYPE 5');
+  }
 }
 
 // ---- display file (render payload): Float32 points relative to the drawing origin, arcs tessellated ----
@@ -602,7 +742,7 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     const m = render([...sec('BLOCKS', block('B0', [])), ...ents([...insert('I0', 'B0', 'MH'), [0, 'MTEXT'], [5, 'T'], [8, 'MH'], [10, 3], [20, 4], [1, 'NOTE']])]).r;
     assert.deepStrictEqual([m.V(0), m.V(1)], [[1], [1]]);
     // a stored display file of format 2 is rebuilt: the parser version (and with it the display file's ETag) moved on
-    assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 6);
+    assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 7);
     assert.deepStrictEqual(r.X(0), [[0, 0], [10, 0], [10, 10], [0, 10]], 'the exact coordinates of the vertices');
     // fix round 1 (R7): a long georeferenced entity keeps its exact vertices in vx
     const X0 = 500000000.1234, Y0 = 2700000000.5678, X1 = X0 + 100000.3, Y1 = Y0 + 50000.7;
@@ -866,6 +1006,17 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     fs.writeFileSync(path.join(dir, 'bad.dxf'), '0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nA\n');
     const b = await run(path.join(dir, 'bad.dxf'));
     assert.strictEqual(b.ok, false); assert.strictEqual(b.transient, false, 'a file that cannot be parsed is not transient'); assert.match(b.error, /truncated/);
+    // the parse cache keeps colour, linetype, pattern and text per entity (FLAT_KEYS); the display file does not grow
+    fs.writeFileSync(path.join(dir, 'c7.dxf'), dxf([...tables([layerRec('KERB', 3)]), ...sec('ENTITIES', [...line('A1', 'KERB', 0, 0, 5, 0, [[6, 'dashed']]),
+      [0, 'MTEXT'], [5, 'T1'], [8, 'KERB'], [10, 0], [20, 0], [1, '{\\fArial|b0;KERB\\PTYPE A}']])]));
+    const c7 = await run(path.join(dir, 'c7.dxf'));
+    assert.strictEqual(c7.ok, true);
+    const cache7 = JSON.parse(require('zlib').gunzipSync(Buffer.from(c7.cache)).toString('utf8'));
+    assert.strictEqual(cache7.version, 7);
+    assert.deepStrictEqual(cache7.flat.map(e => [e.handle, e.color, e.linetype, e.pattern, e.text]), [['A1', 'aci:3', 'DASHED', null, null], ['T1', 'aci:3', 'CONTINUOUS', null, 'KERB TYPE A']]);
+    assert.deepStrictEqual(cache7.layers.find(l => l.name === 'KERB'), { name: 'KERB', color: 3, off: false, frozen: false, linetype: 'CONTINUOUS', rgb: null });
+    const rh = Buffer.from(require('zlib').gunzipSync(Buffer.from(c7.render))), rhl = rh.readUInt32LE(0);
+    assert.ok(!/aci:|DASHED|KERB TYPE/.test(rh.subarray(4, 4 + rhl).toString('utf8')), 'nothing new in the display file header');
     // the workers' own heap cap (Node may ignore Worker resourceLimits): over workerData.heapMb → { ok: false, oom: true }
     const tiny = (f, wd) => new Promise((ok, no) => { const w = new Worker(path.join(__dirname, 'lib', 'dxf', f), { workerData: wd }); w.once('message', m => { w.terminate(); ok(m); }); w.once('error', no); });
     assert.deepStrictEqual(await tiny('worker.js', { file: (fs.writeFileSync(path.join(dir, 'ok.dxf'), dxf([...sec('ENTITIES', line('A1', '0', 0, 0, 5, 0))])), path.join(dir, 'ok.dxf')), heapMb: 0.001 }), { ok: false, oom: true }, 'parse worker stops over its heap cap');
