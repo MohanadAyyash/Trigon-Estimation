@@ -147,11 +147,34 @@ Do this only if the QS should open the app from another PC.
 2. The office network must be set to **Private** in Windows: Settings → Network & Internet → the network → Private. **Never** open the port on Public networks.
 3. From another office PC, open `http://<IPv4 shown in the window>:3100`.
 
-## 9. Start with Windows (optional)
+## 9. Run it like the ERP: start with Windows, daily backup, office access (needs Administrator)
 
-- Double-click `Estimation-Autostart.bat` once.
-- It puts a "Trigon Estimation" shortcut on the Desktop and in the user's Startup folder, so the app starts when this user signs in.
-- No admin rights are needed.
+The ERP on this PC runs as a scheduled task that starts at boot. Trigon Estimation is installed the same way.
+
+1. **ASK** the owner first.
+2. Close the `Estimation-Start.bat` window.
+3. In PowerShell **as Administrator**, run:
+
+   ```powershell
+   cd C:\Trigon-Estimation
+   powershell -ExecutionPolicy Bypass -File deploy\windows\setup-office-server.ps1
+   ```
+
+   Add `-BackupCopyTo "<folder>"` if the owner gives you a second backup location (external disk, share or OneDrive folder).
+
+What the script does:
+- creates the scheduled tasks `TrigonEstimation` (starts at boot and restarts on failure) and `TrigonEstimation-Backup` (daily at 02:45);
+- opens port 3100 for Private and Domain networks only, so step 8 is no longer needed;
+- keeps the PC awake;
+- removes the old Startup shortcut.
+
+It never touches the ERP's tasks or files. When it finishes it prints the office addresses.
+
+Day-to-day files, all in the app folder (details in `deploy/OFFICE-SERVER.md`):
+- **Update:** `Estimation-Update.bat`. It backs up first and never touches `data`.
+- **Restore:** `Estimation-Restore.bat`.
+
+`Estimation-Autostart.bat` is the simpler alternative, for a PC without the scheduled task. Do not use both.
 
 ## 10. Backups — explain to the owner
 
@@ -166,7 +189,7 @@ Do this only if the QS should open the app from another PC.
 
 ## 11. Updating later
 
-When the owner asks for an update:
+When the owner asks for an update: double-click `Estimation-Update.bat` (after step 9), or by hand:
 
 ```powershell
 cd C:\Trigon-Estimation

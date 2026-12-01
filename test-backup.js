@@ -111,6 +111,45 @@ assert.ok(/new DatabaseSync\(src, \{ readOnly: true \}\)/.test(fs.readFileSync(s
   assert.deepStrictEqual(fs.readdirSync(bd), [f], 'no .tmp left');
   fs.rmSync(dir, { recursive: true, force: true });
 }
+// scripts/restore.js: a healthy backup replaces the database (the old one is kept aside, no old WAL is replayed) and the
+// missing drawings come back from the mirror; a damaged or foreign file changes nothing; an open database is refused
+{
+  const restore = (dataDir, arg) => spawnSync(process.execPath, ['--no-warnings', path.join(__dirname, 'scripts', 'restore.js'), ...(arg ? [arg] : [])], { env: { ...process.env, DATA_DIR: dataDir }, encoding: 'utf8' });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'est-restore-'));
+  const mk = (file, title) => { const db = new DatabaseSync(file); db.exec("CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT); CREATE TABLE settings(k TEXT); CREATE TABLE tenders(id INTEGER PRIMARY KEY, title TEXT)"); db.prepare('INSERT INTO tenders(title) VALUES(?)').run(title); db.close(); };
+  fs.mkdirSync(path.join(dir, 'backups', 'drawings'), { recursive: true }); fs.mkdirSync(path.join(dir, 'drawings'));
+  mk(path.join(dir, 'backups', 'estimation-20261101.db'), 'Test From Backup');
+  mk(path.join(dir, 'estimation.db'), 'Test Current');
+  fs.writeFileSync(path.join(dir, 'estimation.db-wal'), 'stale wal');   // must never be replayed onto the restored file
+  const sha = 'a'.repeat(64) + '.pdf', kept = 'b'.repeat(64) + '.dxf';
+  fs.writeFileSync(path.join(dir, 'backups', 'drawings', sha), 'drawing bytes'); fs.writeFileSync(path.join(dir, 'backups', 'drawings', kept), 'mirror copy');
+  fs.writeFileSync(path.join(dir, 'drawings', kept), 'live copy');
+  assert.match(restore(dir).stdout, /estimation-20261101\.db/, 'lists the backups');
+  // a damaged / foreign file: refused, nothing changed
+  fs.writeFileSync(path.join(dir, 'backups', 'estimation-20261102.db'), 'not a database');
+  const bad = restore(dir, 'estimation-20261102.db');
+  assert.strictEqual(bad.status, 1); assert.match(bad.stderr, /cannot be used/);
+  const foreign = path.join(dir, 'backups', 'estimation-20261103.db'); { const f = new DatabaseSync(foreign); f.exec('CREATE TABLE x(a)'); f.close(); }
+  assert.strictEqual(restore(dir, foreign).status, 1, 'not an Estimation database');
+  assert.ok(fs.existsSync(path.join(dir, 'estimation.db-wal')) && !fs.readdirSync(dir).some(f => f.startsWith('estimation-before-restore-')), 'nothing changed on a refusal');
+  fs.rmSync(path.join(dir, 'estimation.db-wal'));
+  // the database is open with a write lock (the app is running): refused
+  { const lock = new DatabaseSync(path.join(dir, 'estimation.db')); lock.exec('BEGIN IMMEDIATE');
+    const busy = restore(dir, 'estimation-20261101.db'); lock.exec('ROLLBACK'); lock.close();
+    assert.strictEqual(busy.status, 1); assert.match(busy.stderr, /in use/); }
+  fs.writeFileSync(path.join(dir, 'estimation.db-wal'), 'stale wal');
+  const ok = restore(dir, 'estimation-20261101.db');
+  assert.strictEqual(ok.status, 0, ok.stderr); assert.match(ok.stdout, /1 drawing file\(s\) copied back/);
+  assert.ok(!fs.existsSync(path.join(dir, 'estimation.db-wal')), 'the old WAL is removed');
+  const r = new DatabaseSync(path.join(dir, 'estimation.db'), { readOnly: true });
+  assert.strictEqual(r.prepare('SELECT title FROM tenders').get().title, 'Test From Backup'); r.close();
+  const aside = fs.readdirSync(dir).find(f => /^estimation-before-restore-.*\.db$/.test(f));
+  assert.ok(aside, 'the previous database is kept');
+  const a = new DatabaseSync(path.join(dir, aside), { readOnly: true }); assert.strictEqual(a.prepare('SELECT title FROM tenders').get().title, 'Test Current'); a.close();
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'drawings', sha), 'utf8'), 'drawing bytes', 'missing drawing copied back');
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'drawings', kept), 'utf8'), 'live copy', 'an existing drawing is never overwritten');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 // final review item 2: a stopped server leaves no WAL to replay. On SIGINT / SIGTERM the server checkpoints the WAL into
 // estimation.db (TRUNCATE) and closes the database, so a restore that replaces estimation.db never meets a stale -wal.
 (async () => {

@@ -11,6 +11,8 @@
 4. لتشغيل التطبيق مع بدء ويندوز: شغّل `Estimation-Autostart.bat` مرة واحدة (ينشئ اختصاراً على سطح المكتب وفي مجلد Startup).
 5. تعرض النافذة عناوين IPv4 للجهاز. يفتح مهندس الكميات (QS) من جهازه `http://<العنوان>:3100`.
 
+**تشغيله متل الـ ERP (مُستحسن على جهاز المكتب):** مهمة مجدولة بتشتغل مع ويندوز، ونسخة احتياطية يومية، وملفات `Estimation-Update.bat` و`Estimation-Restore.bat`. الشرح في `deploy/OFFICE-SERVER.md`.
+
 ### إعداد المدير الأول
 عند أول فتح للتطبيق تظهر شاشة إنشاء حساب المدير: اختر اسم مستخدم وكلمة مرور قوية. بعدها ينشئ المدير من شاشة الإعدادات حسابات المستخدمين: `qs` (يسعّر ويقدّم المناقصات)، `viewer` (عرض فقط). الاعتماد النهائي للمناقصة للمدير فقط. من نفس الشاشة يغيّر المدير دور المستخدم أو يعطّله أو يعيد تعيين كلمة مروره؛ أي تغيير يُخرج ذلك المستخدم من التطبيق، ولا يمكن خفض دور آخر مدير فعّال أو تعطيله.
 
@@ -79,6 +81,8 @@ A construction tender estimating app. It reads company costs (payroll, overhead,
 3. The browser opens `http://localhost:3100`. Keep the command window open while you work; closing it stops the app. The app restarts itself if it stops.
 4. To start the app when Windows starts, run `Estimation-Autostart.bat` once (it creates a Desktop shortcut and a Startup-folder shortcut).
 5. The window prints this PC's IPv4 addresses. The QS opens `http://<that-address>:3100` from their own PC.
+
+**Run it like the ERP (recommended on the office PC):** a scheduled task that starts with Windows, a daily backup, and `Estimation-Update.bat` / `Estimation-Restore.bat`. See `deploy/OFFICE-SERVER.md`.
 
 ### First admin setup
 The first time the app opens it asks you to create the admin account: choose a username and a strong password. The admin then creates users in Settings: `qs` (prices and submits tenders) and `viewer` (read only). Only the admin gives the final approval of a tender. On the same screen the admin changes a user's role, disables a user or resets a password; any change signs that user out, and the last active admin cannot be demoted or disabled.

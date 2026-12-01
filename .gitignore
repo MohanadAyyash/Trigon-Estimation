@@ -1,3 +1,7 @@
 data/
 node_modules/
 .superpowers/
+run-server.cmd
+run-backup.cmd
+data-backup-*/
+app-backup-*/
