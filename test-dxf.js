@@ -596,9 +596,20 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     ...block('D0', insert('d0', 'D1', 'MID', [[62, 0], [6, 'BYBLOCK']]))]), ...ents(insert('DT', 'D0', 'TOP', [[420, 0x0a0b0c], [6, 'center']]))]);
   assert.deepStrictEqual(deep.map(e => [e.handle, e.layer, e.color, e.linetype]), [['DT', 'TOP', 'rgb:0A0B0C', 'CENTER'], ['DT/d0', 'MID', 'rgb:0A0B0C', 'CENTER'],
     ['DT/d0/d1', 'MID', 'rgb:0A0B0C', 'CENTER'], ['DT/d0/d1/DL', 'MID', 'rgb:0A0B0C', 'CENTER']]);
-  // a corrupt colour is an error, never a silent default
-  assert.throws(() => fl(ents(line('BC', '0', 0, 0, 1, 0, [[62, 'red']]))), /LINE BC/);
-  assert.throws(() => fl(ents(line('BT', '0', 0, 0, 1, 0, [[420, '']]))), /LINE BT/);
+  // R9: a colour value that is not a number never refuses the file: warning bad_color, the colour is BYLAYER, and the
+  // quantities are what parser v6 gave (v6 ignored 62 / 420 on entities)
+  const badPairs = [...tables([lay5('RED', 1), lay5('LT', 2, 'CONTINUOUS', [[420, 'green']])]), ...sec('BLOCKS', block('BB', line('BI', '0', 0, 0, 2, 0, [[62, 'byblock?']]))),
+    ...ents([...line('BC', 'RED', 0, 0, 3, 4, [[62, 'red']]), ...line('BT', 'RED', 0, 0, 1, 0, [[62, 3], [420, '']]), ...lwp('BP', sq(0, 0, 10), true, 'RED').concat([[62, 'x']]),
+      ...insert('BN', 'BB', 'RED', [[62, 4]]), ...insert('BM', 'BB', 'RED', [[10, 50]]), ...line('BL', 'LT', 0, 0, 1, 0)])];
+  const badDoc = parseDxf(dxf(badPairs)), bad = flatten(badDoc);
+  assert.deepStrictEqual(badDoc.warnings.filter(w => w.code === 'bad_color'), [{ code: 'bad_color', detail: 'LAYER LT' }, { code: 'bad_color', detail: 'BC' },
+    { code: 'bad_color', detail: 'BT' }, { code: 'bad_color', detail: 'BP' }, { code: 'bad_color', detail: 'BI' }], 'one warning per entity, block contents once');
+  assert.deepStrictEqual(bad.map(e => [e.handle, e.color]), [['BC', 'aci:1'], ['BT', 'aci:1'], ['BP', 'aci:1'], ['BN', 'aci:4'], ['BN/BI', 'aci:1'], ['BM', 'aci:1'], ['BM/BI', 'aci:1'], ['BL', 'aci:2']]);
+  assert.strictEqual(badDoc.layers.find(l => l.name === 'LT').rgb, null);
+  // recorded with parser v6 on the same file
+  assert.strictEqual(digest(pick(bad)), '4ccd54ebddd9ef4e', 'quantities and geomKeys as parser v6');
+  const badT = layerTable(bad, badDoc.layers, 'm');
+  near(byL(badT, 'RED').open_length, 5 + 1 + 2 + 2); near(byL(badT, 'RED').area, 100);
 
   // text: MTEXT codes stripped, whitespace collapsed, at most 200 characters; TEXT keeps its backslashes
   const txt = (type, codes) => fl(ents([[0, type], [5, 'TT'], [8, 'TX'], [10, 0], [20, 0], [40, 1], ...codes]))[0].text;
