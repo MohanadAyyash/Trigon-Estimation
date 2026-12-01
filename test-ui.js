@@ -72,6 +72,14 @@ server.listen(0, async () => {
       const want = f.endsWith('.woff2') ? /^font\/woff2/ : f.endsWith('.svg') ? /^image\/svg\+xml/ : /^text\/plain/;
       assert.match(r.headers.get('content-type') || '', want, f + ' content type');
     }
+    // static files are revalidated every time (no-cache + ETag), so an update shows at once through the browser and the
+    // Cloudflare tunnel; an unchanged file answers 304 with no body
+    for (const f of ['/', '/app.js', '/style.css']) {
+      const r = await fetch(origin + f), etag = r.headers.get('etag');
+      assert.strictEqual(r.headers.get('cache-control'), 'no-cache', f + ' no-cache'); assert.ok(etag, f + ' has an ETag');
+      const again = await fetch(origin + f, { headers: { 'If-None-Match': etag } });
+      assert.strictEqual(again.status, 304, f + ' unchanged → 304'); assert.strictEqual((await again.arrayBuffer()).byteLength, 0);
+    }
 
     let pw = null;
     try { pw = require('playwright'); } catch (e) { console.log('ui: playwright not installed, browser smoke skipped'); }

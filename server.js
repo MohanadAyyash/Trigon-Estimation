@@ -214,7 +214,15 @@ function serveStatic(req, res, url) {
   if (rel === '/') rel = '/index.html';
   const file = Object.hasOwn(SHARED, rel) ? SHARED[rel] : path.join(PUB, rel);
   if (!Object.hasOwn(SHARED, rel) && file !== PUB && !file.startsWith(PUB + path.sep)) return send(res, 403, 'forbidden');
-  fs.readFile(file, (err, buf) => err ? send(res, 404, 'not found') : send(res, 200, buf, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' }));
+  // no-cache + ETag: browsers and the Cloudflare tunnel always check with the server, so an update shows at once
+  // (a 304 when nothing changed, so nothing is downloaded again)
+  fs.readFile(file, (err, buf) => {
+    if (err) return send(res, 404, 'not found');
+    const etag = '"' + crypto.createHash('sha1').update(buf).digest('hex') + '"';
+    const headers = { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ETag: etag };
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, { 'Cache-Control': 'no-cache', ETag: etag }); return res.end(); }
+    send(res, 200, buf, headers);
+  });
 }
 
 const server = http.createServer(async (req, res) => {
