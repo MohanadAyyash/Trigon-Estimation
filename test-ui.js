@@ -81,6 +81,60 @@ server.listen(0, async () => {
       assert.strictEqual(again.status, 304, f + ' unchanged → 304'); assert.strictEqual((await again.arrayBuffer()).byteLength, 0);
     }
 
+    // ---- installable app (PWA): manifest, icons, service worker ------------------------------------------------
+    for (const tag of ['<link rel="manifest" href="/manifest.webmanifest">', '<link rel="apple-touch-icon" href="/apple-touch-icon.png">', 'viewport-fit=cover',
+      '<meta name="theme-color" content="#1F3A5F">', '<meta name="apple-mobile-web-app-capable" content="yes">', 'name="apple-mobile-web-app-status-bar-style"']) assert.ok(html.includes(tag), 'index.html head: ' + tag);
+    const pngSize = b => { assert.strictEqual(b.subarray(1, 4).toString(), 'PNG', 'a PNG file'); return `${b.readUInt32BE(16)}x${b.readUInt32BE(20)}`; };
+    {
+      const r = await fetch(origin + '/manifest.webmanifest');
+      assert.strictEqual(r.status, 200); assert.strictEqual(r.headers.get('content-type'), 'application/manifest+json', 'manifest content type');
+      assert.strictEqual(r.headers.get('cache-control'), 'no-cache', 'manifest no-cache');
+      const m = JSON.parse(await r.text());
+      assert.strictEqual(m.name, 'Trigon Estimation'); assert.ok(m.short_name && m.short_name.length <= 12, 'short name fits under a home-screen icon');
+      assert.strictEqual(m.display, 'standalone'); assert.strictEqual(m.start_url, './'); assert.strictEqual(m.scope, './');
+      assert.strictEqual(m.theme_color, '#1F3A5F'); assert.strictEqual(m.background_color, '#F2F1EE');
+      const icons = Object.fromEntries(m.icons.map(i => [i.src + (i.purpose ? ' ' + i.purpose : ''), i]));
+      assert.deepStrictEqual(Object.keys(icons).sort(), ['icon-192.png', 'icon-512.png', 'icon-maskable-512.png maskable'], 'manifest icons');
+      for (const i of [...m.icons, { src: 'apple-touch-icon.png', sizes: '180x180' }]) {
+        const ir = await fetch(new URL(i.src, origin + '/manifest.webmanifest'));
+        assert.strictEqual(ir.status, 200, i.src); assert.strictEqual(ir.headers.get('content-type'), 'image/png', i.src + ' content type');
+        assert.strictEqual(pngSize(Buffer.from(await ir.arrayBuffer())), i.sizes, i.src + ' size');
+      }
+    }
+    // sw.js: the version stamped in, never cached by the browser, and every file of the app shell exists (one missing
+    // file would leave the cache empty)
+    const swr = await fetch(origin + '/sw.js'), swText = await swr.text();
+    assert.strictEqual(swr.status, 200); assert.match(swr.headers.get('content-type'), /^text\/javascript/);
+    assert.strictEqual(swr.headers.get('cache-control'), 'no-cache', 'sw.js no-cache'); assert.strictEqual(swr.headers.get('service-worker-allowed'), '/');
+    assert.ok(!swText.includes('__VERSION__'), 'sw.js has the version stamped in');
+    const swVersion = (/const VERSION = '([0-9a-f]{12})'/.exec(swText) || [])[1];
+    assert.ok(swVersion, 'sw.js version is a hash');
+    { const again = await fetch(origin + '/sw.js', { headers: { 'If-None-Match': swr.headers.get('etag') } }); assert.strictEqual(again.status, 304, 'sw.js unchanged → 304'); }
+    const SHELL = JSON.parse(/const SHELL = (\[[^\]]+\])/.exec(swText)[1].replace(/'/g, '"'));
+    const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map(m => m[1]), styles = [...html.matchAll(/<link rel="stylesheet" href="([^"]+)"/g)].map(m => m[1]);
+    assert.ok(scripts.length >= 10, 'index.html scripts found');
+    for (const f of [...scripts, ...styles, ...faces.map(x => '/fonts/' + x), '/index.html', '/brand/logo.svg', '/brand/mark.svg', '/manifest.webmanifest']) assert.ok(SHELL.includes(f), 'sw.js precaches ' + f);
+    for (const f of SHELL) { assert.ok(!f.startsWith('/api/'), 'never caches the API: ' + f); assert.strictEqual((await fetch(origin + f)).status, 200, 'app shell file ' + f); }
+    // the version is a hash of the app files: the same files give the same version, a changed file (or a changed shared
+    // file) a new one; sw.js itself is not part of it
+    {
+      const { appVersion } = require('./server.js');
+      const d = fs.mkdtempSync(path.join(os.tmpdir(), 'est-ver-'));
+      try {
+        fs.mkdirSync(path.join(d, 'sub')); fs.writeFileSync(path.join(d, 'app.js'), 'one'); fs.writeFileSync(path.join(d, 'sub', 'x.css'), 'a{}'); fs.writeFileSync(path.join(d, 'sw.js'), 'sw');
+        const shared = path.join(d, 'shared.txt'); fs.writeFileSync(shared, 'lib');
+        const v1 = appVersion(d, [['/lib/x.js', shared]]);
+        assert.match(v1, /^[0-9a-f]{12}$/); assert.strictEqual(appVersion(d, [['/lib/x.js', shared]]), v1, 'same files, same version');
+        fs.writeFileSync(path.join(d, 'sw.js'), 'sw changed'); assert.strictEqual(appVersion(d, [['/lib/x.js', shared]]), v1, 'sw.js is not part of the version');
+        fs.writeFileSync(path.join(d, 'sub', 'x.css'), 'a{color:red}'); const v2 = appVersion(d, [['/lib/x.js', shared]]);
+        assert.notStrictEqual(v2, v1, 'a changed file in a sub-folder gives a new version');
+        fs.writeFileSync(path.join(d, 'new.png'), ''); const v3 = appVersion(d, [['/lib/x.js', shared]]); assert.notStrictEqual(v3, v2, 'a new file gives a new version');
+        fs.writeFileSync(shared, 'lib 2'); assert.notStrictEqual(appVersion(d, [['/lib/x.js', shared]]), v3, 'a changed shared file gives a new version');
+        assert.strictEqual(appVersion(path.join(__dirname, 'public'), [['/lib/takeoff/manual.js', path.join(__dirname, 'lib', 'takeoff', 'manual.js')],
+          ['/lib/takeoff/formula.js', path.join(__dirname, 'lib', 'takeoff', 'formula.js')], ['/lib/draft.js', path.join(__dirname, 'lib', 'draft.js')]]), swVersion, 'the served sw.js carries the version of the app files');
+      } finally { fs.rmSync(d, { recursive: true, force: true }); }
+    }
+
     let pw = null;
     try { pw = require('playwright'); } catch (e) { console.log('ui: playwright not installed, browser smoke skipped'); }
     if (!pw) { console.log('ui ok'); done(0); }
@@ -116,6 +170,58 @@ server.listen(0, async () => {
 
     // ---- browser smoke ----------------------------------------------------------------------------------
     browser = await pw.chromium.launch();
+    // the installable app: the service worker registers, takes over the page, keeps the app shell in its cache (index.html,
+    // scripts, styles, fonts) and never the API: an /api/ answer always comes from the server
+    {
+      const sctx = await browser.newContext(), sp = await sctx.newPage(), swErrors = [];
+      sp.on('console', m => { if (m.type() === 'error') swErrors.push(m.text()); }); sp.on('pageerror', e => swErrors.push(e.message));
+      await sp.goto(origin + '/');
+      await sp.waitForFunction(() => !!navigator.serviceWorker.controller, null, { timeout: 15000 });
+      assert.strictEqual(await sp.evaluate(() => location.href), origin + '/', 'first install does not reload the page');
+      const cached = async () => sp.evaluate(async () => { const out = {}; for (const k of await caches.keys()) out[k] = (await (await caches.open(k)).keys()).map(r => new URL(r.url).pathname); return out; });
+      let c = await cached();
+      assert.deepStrictEqual(Object.keys(c), ['estimation-' + swVersion], 'one cache, named after the version');
+      assert.deepStrictEqual(c['estimation-' + swVersion].slice().sort(), SHELL.slice().sort(), 'the app shell is cached');
+      const nav = await sp.reload();
+      assert.ok(nav.fromServiceWorker(), 'the app page opens from the service worker');
+      await sp.waitForSelector('#root form, #root .side');
+      const [apiRes] = await Promise.all([sp.waitForResponse(r => r.url().endsWith('/api/status')), sp.evaluate(() => fetch('/api/status').then(r => r.json()))]);
+      assert.strictEqual(apiRes.fromServiceWorker(), false, 'an /api/ answer comes from the server, not the service worker');
+      const [cssRes] = await Promise.all([sp.waitForResponse(r => r.url().endsWith('/style.css')), sp.evaluate(() => fetch('/style.css').then(r => r.text()))]);
+      assert.ok(cssRes.fromServiceWorker(), 'an app file comes from the service worker cache');
+      c = await cached();
+      assert.ok(Object.values(c).flat().every(p => !p.startsWith('/api/')), 'nothing from /api/ is cached: ' + JSON.stringify(c));
+      assert.strictEqual(await sp.locator('#sw-update').count(), 0, 'no update bar without an update');
+      assert.deepStrictEqual(swErrors, [], 'no console errors with the service worker');
+      await sctx.close();
+    }
+    // an update: the device runs an older version (its sw.js served once with another version), the server has a new one.
+    // A bar offers it; the page reloads only when the user presses the button, then runs the new version, old cache gone.
+    {
+      const uctx = await browser.newContext(), up = await uctx.newPage(), uErrors = [];
+      up.on('console', m => { if (m.type() === 'error') uErrors.push(m.text()); }); up.on('pageerror', e => uErrors.push(e.message));
+      let first = true;
+      await uctx.route('**/sw.js', async r => {
+        if (!first) return r.continue();
+        first = false;
+        const res = await r.fetch(); r.fulfill({ response: res, body: (await res.text()).replace(swVersion, 'feedbeef0001') });
+      });
+      await up.goto(origin + '/');
+      await up.waitForFunction(() => !!navigator.serviceWorker.controller, null, { timeout: 15000 });
+      assert.deepStrictEqual(await up.evaluate(() => caches.keys()), ['estimation-feedbeef0001'], 'the old version is installed');
+      await up.evaluate(() => navigator.serviceWorker.getRegistration().then(reg => reg.update()));
+      await up.waitForSelector('#sw-update button');
+      assert.strictEqual(await up.textContent('#sw-update span'), I18N.en.sw_update_ready);
+      assert.strictEqual(await up.evaluate(() => navigator.serviceWorker.controller.state), 'activated', 'the old version runs until the user says so');
+      await up.evaluate(() => { window.__notReloaded = 1; });
+      await Promise.all([up.waitForEvent('framenavigated'), up.click('#sw-update button')]);
+      await up.waitForFunction(() => !window.__notReloaded && !!navigator.serviceWorker.controller);
+      await up.waitForFunction(v => caches.keys().then(k => k.join() === 'estimation-' + v), swVersion);
+      await up.waitForSelector('#root form, #root .side');
+      assert.strictEqual(await up.locator('#sw-update').count(), 0, 'no bar after the reload');
+      assert.deepStrictEqual(uErrors, [], 'no console errors during the update');
+      await uctx.close();
+    }
     const page = await browser.newPage({ viewport: { width: 1360, height: 1000 }, deviceScaleFactor: 1 });
     const errors = [];
     page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });

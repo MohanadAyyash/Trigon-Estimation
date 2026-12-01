@@ -4,3 +4,4 @@ public/vendor/** -text
 # brand fonts and logos are copied byte for byte from Trigon ERP
 public/fonts/** -text
 public/brand/** -text
+public/*.png -text
