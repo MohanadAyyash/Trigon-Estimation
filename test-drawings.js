@@ -3268,7 +3268,7 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         ['b5', 'paired', 'KERB RED', 'open_length', 'm', 1], ['b6', 'paired', 'أسفلت طرق', 'area', 'm2', 2], ['b7', 'unnamed', 'MH', 'count', 'nr', 2]]);
       assert.strictEqual(row('b2').qty, E.lp); nearR(row('b3').qty, E.conc * 1e-4, 'conc m2'); nearR(row('b4').qty, E.kerb * 0.01, 'kerb m'); nearR(row('b6').qty, E.asphalt * 1e-4, 'asphalt m2');
       assert.deepStrictEqual(row('b3').signature, { type: 'hatch', pattern: 'AR-CONC', gradient: false, color: 'aci:8', layer: 'HATCH-CONC' });
-      assert.deepStrictEqual(row('b3').flags, { incomplete: false, dropped: 0, area_null: 0, approx: 0, duplicates: 0, mixed: null, cross_duplicates: 0, cross_rows: [], too_many: false, empty: false });
+      assert.deepStrictEqual(row('b3').flags, { incomplete: false, dropped: 0, area_null: 0, approx: 0, duplicates: 0, mixed: null, cross_duplicates: 0, cross_rows: [], too_many: false, empty: false, anonymous_block: false });
       assert.strictEqual(row('b3').handles_sha, crypto.createHash('sha256').update(['H1', 'H2'].join('\n')).digest('hex'), 'sha256 of the sorted handles');
       assert.ok(p.rows.every(x => !('handles' in x) && !('totals' in x)), 'never a handle list in the preview');
       assert.deepStrictEqual(row('b1').flags, null);
@@ -3318,6 +3318,39 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         ['KERB', 'X$0$Y$0$KERB', 30, 'm'], ['TREE', 'X$0$Y$0$TREE', 3, 'nr'], ['Y', 'X$0$Y', 1, 'nr']]);
       assert.ok(!xc.rows.some(x => /NOTES/.test(x.name)), 'the text-only layer is hidden');
       assert.strictEqual(xc.rows[3].nested, true, 'TREE is only nested in the bound xref: counted nested');
+      assert.strictEqual(xc.rows[3].nested_auto, true, 'nested by the default rule');
+      // fix round 1, R11(b, c): a name filter and minQty for the catalogue (also with the handles body)
+      const xf = await ok(prev({ source: 'catalogue', filter: 'Paving', minQty: 200 }, viewer, uc.j.id), 'filtered catalogue');
+      assert.deepStrictEqual([xf.rows.map(x => x.label), xf.filtered, xf.hidden, xf.truncated], [['PAVING TYPE 02'], 3, 1, 0]);
+      assert.deepStrictEqual((await ok(call('POST', `drawings/${uc.j.id}/legend/handles`, { source: 'catalogue', filter: 'Paving', minQty: 200, row: xf.rows[0].id }, viewer), 'filtered handles')).handles, ['C3']);
+      r = await prev({ source: 'sample', handle: 'C3', filter: 'x' }, viewer, uc.j.id); assert.strictEqual(r.s, 400); assert.match(r.j.error, /catalogue/);
+      // R12: boxes in drawing units up to 1e13 (a georeferenced Y ≈ 2.7e9 passes; 1e14 is refused)
+      assert.strictEqual((await prev({ source: 'box', rect: [499990, 2.7e9 - 10, 500100, 2.7e9 + 10] })).s, 200);
+      r = await prev({ source: 'box', rect: [0, 0, 1e14, 1] }); assert.strictEqual(r.s, 400); assert.match(r.j.error, /rect must be/);
+      // R12: identical searches in flight share one worker run; the highlight request and a repeated preview use the
+      // result cache (no new worker); a third search waiting → 429
+      {
+        const W = ctx.drawings._workers, LG = ctx.drawings._legend, H = ctx.drawings._hooks;
+        const until = async (f, what) => { const t0 = Date.now(); while (!f()) { if (Date.now() - t0 > WAIT_MS) throw new Error('waited too long for ' + what); await new Promise(z => setTimeout(z, 10)); } };
+        let release; const gate = new Promise(z => { release = z; });
+        H.beforeLegendJob = () => gate;
+        const s0 = W.started, l0 = LG(), Q1 = { source: 'catalogue', filter: 'hatch' };
+        const pa = prev(Q1), pb = prev(Q1, qs);
+        await until(() => LG().shared === l0.shared + 1, 'the second identical preview to join');
+        const pc = prev({ source: 'catalogue', filter: 'kerb' });
+        await until(() => LG().queued === 2, 'two searches queued');
+        r = await prev({ source: 'catalogue', filter: 'asphalt' });
+        assert.strictEqual(r.s, 429); assert.strictEqual(r.j.error, 'busy, try again');
+        H.beforeLegendJob = null; release();
+        const [ra, rb, rc] = await Promise.all([pa, pb, pc]);
+        assert.deepStrictEqual([ra.s, rb.s, rc.s], [200, 200, 200]); assert.deepStrictEqual(ra.j, rb.j, 'the same result');
+        assert.strictEqual(W.started - s0, 2, 'one worker for the two identical previews, one for the other');
+        const s1 = W.started;
+        assert.deepStrictEqual((await ok(call('POST', `drawings/${DL}/legend/handles`, { ...Q1, row: ra.j.rows[0].id }, viewer), 'handles')).count, ra.j.rows[0].handles_count);
+        assert.deepStrictEqual((await ok(prev(Q1), 'again')).rows, ra.j.rows);
+        assert.strictEqual(W.started, s1, 'handles after a preview and a repeated preview: no new worker');
+        assert.strictEqual(LG().queued, 0);
+      }
     }
     // ---- restart while parsing: a drawing left 'parsing' is parsed again on start --------------------------
     {
