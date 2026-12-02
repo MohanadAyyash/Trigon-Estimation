@@ -495,10 +495,20 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
     const fl5 = flatOf(dxf(sec('ENTITIES', [...line('K', 'KERB', 0, 0, 5, 0), [0, 'MLINE'], [5, 'ML'], [8, 'KERB']])));
     const r5 = L.preview(fl5, L.cleanRequest({ source: 'sample', handle: 'K' })).rows[0];
     assert.deepStrictEqual([r5.handles, r5.qty, r5.sel.dropped], [['K', 'ML'], 5, 1]);
-    // with excluded boxes, a top-level placeholder without a position (no bbox) is left out of a box / sample row
+    assert.strictEqual(r5.unplaced, 1, 'a top-level placeholder without a position');
+    // fix round 2: a placeholder without a position is kept in every source, excluded boxes or not (a box preview always
+    // has one: the legend box): it never adds, it makes the row incomplete, and `unplaced` says why it was not excluded
     const r5x = L.preview(fl5, L.cleanRequest({ source: 'sample', handle: 'K', exclude: [[100, 100, 200, 200]] })).rows[0];
-    assert.deepStrictEqual([r5x.handles, r5x.sel.dropped], [['K'], 0]);
+    assert.deepStrictEqual([r5x.handles, r5x.sel.dropped, r5x.unplaced], [['K', 'ML'], 1, 1]);
     assert.deepStrictEqual(L.preview(fl5, L.cleanRequest({ source: 'catalogue', exclude: [[100, 100, 200, 200]] })).rows[0].handles, ['K', 'ML'], 'the catalogue keeps it');
+    const fl6 = flatOf(dxf(sec('ENTITIES', [...line('LS', 'KERB', 1000, 1, 1010, 1), ...text('LT', 'KERB', 1015, 0, 'KERB'), ...line('K', 'KERB', 0, 0, 5, 0), [0, 'MLINE'], [5, 'ML'], [8, 'KERB']])));
+    const r6 = L.preview(fl6, L.cleanRequest({ source: 'box', rect: [990, -5, 1050, 5] })).rows[0];
+    assert.deepStrictEqual([r6.text, r6.handles, r6.qty, r6.sel.dropped, r6.unplaced], ['KERB', ['K', 'ML'], 5, 1, 1], 'a box row shows the unmeasured element');
+    assert.strictEqual(L.preview(fl6, L.cleanRequest({ source: 'sample', handle: 'K' })).rows[0].unplaced, 1);
+    assert.strictEqual(L.preview(flat, L.cleanRequest({ source: 'sample', handle: 'K1' })).rows[0].unplaced, 0);
+    // matches() refuses a line / closed signature with no field (it would match every line)
+    assert.throws(() => L.matches(fl6, { type: 'line' }, []), /at least one field/);
+    assert.throws(() => L.matches(fl6, { type: 'block' }, []), /needs block/);
   }
 
   // (c) catalogue: bound-xref labels, sorted by metric then quantity, text-only layers hidden, nested-only blocks nested
@@ -595,6 +605,9 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
     assert.deepStrictEqual(one({ source: 'sample', handle: 'XR/t1' }, cf).map(r => [r.nested, r.nested_auto]), [[true, true]]);
     const lpn = pv({ source: 'box', rect: FX.LEGEND_RECT, overrides: { b2: { nested: true } } }).rows.find(r => r.id === 'b2');
     assert.deepStrictEqual([lpn.nested, lpn.nested_auto], [true, undefined]);
+    // an explicit nested on a row already nested by the default rule: nested_auto cleared
+    const ctn = L.preview(cf, L.cleanRequest({ source: 'catalogue', overrides: { [ct.id]: { nested: true } } })).rows.find(r => r.id === ct.id);
+    assert.deepStrictEqual([ctn.nested, ctn.nested_auto, ctn.qty], [true, undefined, 3]);
     assert.strictEqual(pv({ source: 'box', rect: FX.LEGEND_RECT }).rows.find(r => r.id === 'b2').nested_auto, undefined);
     // R12: an anonymous / dynamic block (*U…) row is flagged, not resolved
     const an = flatOf(dxf([...sec('BLOCKS', block('*U12', [])), ...sec('ENTITIES', [...insert('AU', '*U12', 'A', 0, 0), ...insert('AV', '*U12', 'A', 5, 0)])]));

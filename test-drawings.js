@@ -3268,7 +3268,7 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         ['b5', 'paired', 'KERB RED', 'open_length', 'm', 1], ['b6', 'paired', 'أسفلت طرق', 'area', 'm2', 2], ['b7', 'unnamed', 'MH', 'count', 'nr', 2]]);
       assert.strictEqual(row('b2').qty, E.lp); nearR(row('b3').qty, E.conc * 1e-4, 'conc m2'); nearR(row('b4').qty, E.kerb * 0.01, 'kerb m'); nearR(row('b6').qty, E.asphalt * 1e-4, 'asphalt m2');
       assert.deepStrictEqual(row('b3').signature, { type: 'hatch', pattern: 'AR-CONC', gradient: false, color: 'aci:8', layer: 'HATCH-CONC' });
-      assert.deepStrictEqual(row('b3').flags, { incomplete: false, dropped: 0, area_null: 0, approx: 0, duplicates: 0, mixed: null, cross_duplicates: 0, cross_rows: [], too_many: false, empty: false, anonymous_block: false });
+      assert.deepStrictEqual(row('b3').flags, { incomplete: false, dropped: 0, area_null: 0, approx: 0, duplicates: 0, mixed: null, cross_duplicates: 0, cross_rows: [], too_many: false, empty: false, anonymous_block: false, unplaced: 0 });
       assert.strictEqual(row('b3').handles_sha, crypto.createHash('sha256').update(['H1', 'H2'].join('\n')).digest('hex'), 'sha256 of the sorted handles');
       assert.ok(p.rows.every(x => !('handles' in x) && !('totals' in x)), 'never a handle list in the preview');
       assert.deepStrictEqual(row('b1').flags, null);
@@ -3350,6 +3350,34 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         assert.deepStrictEqual((await ok(prev(Q1), 'again')).rows, ra.j.rows);
         assert.strictEqual(W.started, s1, 'handles after a preview and a repeated preview: no new worker');
         assert.strictEqual(LG().queued, 0);
+        // fix round 2: one reply holds at most the budget of handle text. Loosened, overlapping rows (b4 takes b5's red
+        // kerb too): the rows that do not fit carry no text, and their handles are searched again for that row only
+        const LIM = ctx.drawings._legendLimits, chars0 = LIM.chars;
+        LIM.chars = 6;   // b3 'H1\nH2' (5) fits; b2 (8 chars) and every row after b3 (1 char left) do not
+        try {
+          const LQ = { ...BOX, overrides: { b4: { signature: { layer: 'KERB', linetype: 'DASHED' } } } };
+          const lp = await ok(prev(LQ), 'budget preview');
+          assert.ok(lp.rows.every(x => !('handles_text' in x) && !('handles_text_omitted' in x)), 'never in a preview');
+          const s2 = W.started;
+          const hb = async id => (await ok(call('POST', `drawings/${DL}/legend/handles`, { ...LQ, row: id }, viewer), 'handles ' + id));
+          assert.deepStrictEqual((await hb('b3')).handles, ['H1', 'H2']);
+          assert.strictEqual(W.started, s2, 'a row whose text fitted: from the cache');
+          assert.deepStrictEqual(await hb('b4'), { row: 'b4', count: 3, handles: ['K1', 'K2', 'K4'], truncated: false });
+          assert.deepStrictEqual(await hb('b5'), { row: 'b5', count: 1, handles: ['K4'], truncated: false });
+          assert.deepStrictEqual((await hb('b2')).handles, ['P1', 'P2', 'P3']);
+          assert.strictEqual(W.started - s2, 3, 'each left-out row searched again, for that row only');
+          assert.deepStrictEqual([lp.rows.find(x => x.id === 'b4').flags.cross_rows, lp.rows.find(x => x.id === 'b5').flags.cross_rows], [['b5'], ['b4']]);
+        } finally { LIM.chars = chars0; }
+      }
+      // fix round 2: a placeholder with no position (a top-level MLINE) is kept in a box row: unplaced, incomplete
+      {
+        const { dxf, sec, tables, layer, line, text } = FX;
+        const um = await upload(TL, 'Unplaced', Buffer.from(dxf([...tables([layer('KERB')]), ...sec('ENTITIES', [...line('LS', 'KERB', 1000, 1, 1010, 1), ...text('LT', 'KERB', 1015, 0, 'KERB'),
+          ...line('K', 'KERB', 0, 0, 5, 0), [0, 'MLINE'], [5, 'ML'], [8, 'KERB']])])), qs);
+        assert.strictEqual((await waitDone(um.j.id, qs)).status, 'ready');
+        await ok(call('PUT', `drawings/${um.j.id}/units`, { units: 'm' }, qs), 'units');
+        const ur = (await ok(prev({ source: 'box', rect: [990, -5, 1050, 5] }, viewer, um.j.id), 'unplaced')).rows[0];
+        assert.deepStrictEqual([ur.text, ur.qty, ur.handles_count, ur.flags.incomplete, ur.flags.dropped, ur.flags.unplaced], ['KERB', 5, 2, true, 1, 1]);
       }
     }
     // ---- restart while parsing: a drawing left 'parsing' is parsed again on start --------------------------

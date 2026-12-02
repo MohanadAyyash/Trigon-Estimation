@@ -229,7 +229,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
       (SELECT COUNT(*) FROM calibrations c WHERE c.drawing_id=d.id AND c.region IS NOT NULL AND c.copied_from IS NOT NULL) AS regions_copied
       FROM drawings d WHERE d.tender_id=? AND d.pending=0 ORDER BY d.id`).all(t.id),
   });
-  ctx.drawings = { hasMeasurements, rowMeasuredQty, rowMeasurements, unlinkRows, cloneForTender, deleteForTender, hasPendingReplacement, reportData, _workers: workers, _summaries: () => summaries, _hooks: hooks, _legend: () => ({ ...legendStats, queued: legendQueued, cached: legendResults.size }) };   // _ = test hooks
+  ctx.drawings = { hasMeasurements, rowMeasuredQty, rowMeasurements, unlinkRows, cloneForTender, deleteForTender, hasPendingReplacement, reportData, _workers: workers, _summaries: () => summaries, _hooks: hooks, _legend: () => ({ ...legendStats, queued: legendQueued, cached: legendResults.size }), get _legendLimits() { return legendLimits; } };   // _ = test hooks
 
   // ---- upload: stream to a temp file while hashing; 413 the moment the limit is passed -----------------------
   // a received file is held until its drawing row is written; a file that ends with no drawing row (the tender was
@@ -350,28 +350,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   const runSelect = (sha, handles, metric, nested) => spawnWorker(SELECT_WORKER, { file: cacheFile(sha), handles, metric, nested: !!nested }, m => m,
     { timeout: 'the selection total timed out', bad: 'bad reply from the selection total', oom: 'the selection is too large to total', stopped: 'the selection total stopped unexpectedly' });
   // a legend preview (batch 5) in the same worker, on the same cache: rows, matches and totals, or one row's handles
-  const runLegend = (sha, q, f) => spawnWorker(SELECT_WORKER, { file: cacheFile(sha), legend: q, f, maxHandles: MAX_HANDLES }, m => m,
+  const runLegend = (sha, q, f, row) => spawnWorker(SELECT_WORKER, { file: cacheFile(sha), legend: q, f, row, maxHandles: MAX_HANDLES, textBudget: legendLimits.chars }, m => m,
     { timeout: 'the legend search timed out', bad: 'bad reply from the legend search', oom: 'the drawing is too large for the legend search', stopped: 'the legend search stopped unexpectedly' });
   // R12: a legend search reads the whole cache (seconds on a large drawing). Identical requests in flight (same file,
   // units and cleaned request) share one run; the last LEGEND_LRU results are kept (within LEGEND_CACHE_CHARS of handle
   // text) for the highlight request and repeated previews; at most LEGEND_QUEUE searches wait or run at once, else 429.
-  const LEGEND_LRU = 8, LEGEND_QUEUE = 2, LEGEND_CACHE_CHARS = 64 * 1024 * 1024;
+  // One reply holds at most legendLimits.chars of handle text (the worker leaves the rest out: those rows' handles are
+  // searched again, for that row only, when asked for); a result over the budget is never cached.
+  const LEGEND_LRU = 8, LEGEND_QUEUE = 2;
+  const legendLimits = { chars: 64 * 1024 * 1024 };   // _legendLimits: test hook
   const legendResults = new Map(), legendInflight = new Map(), legendStats = { runs: 0, shared: 0, hits: 0 };
   let legendQueued = 0;
   const legendChars = r => r.rows.reduce((n, x) => n + (x.handles_text ? x.handles_text.length : 0), 0);
-  function legendResult(d, q) {
-    const key = d.sha256 + '\0' + d.units + '\0' + JSON.stringify(q);
+  // row: one row's handles only (a row whose handle text was left out of the reply); not cached
+  function legendResult(d, q, row) {
+    const key = d.sha256 + '\0' + d.units + '\0' + JSON.stringify(q) + (row === undefined ? '' : '\0#' + row);
     if (legendResults.has(key)) { const v = legendResults.get(key); legendResults.delete(key); legendResults.set(key, v); legendStats.hits++; return Promise.resolve(v); }
     if (legendInflight.has(key)) { legendStats.shared++; return legendInflight.get(key); }
     if (legendQueued >= LEGEND_QUEUE) bad('busy, try again', 429);
     legendQueued++; legendStats.runs++;
     const p = (async () => {
       if (hooks.beforeLegendJob) await hooks.beforeLegendJob();
-      return cacheJob(d.sha256, () => runLegend(d.sha256, q, UNIT_TO_M[d.units]), 'search the drawing');
+      return cacheJob(d.sha256, () => runLegend(d.sha256, q, UNIT_TO_M[d.units], row), 'search the drawing');
     })().then(r => {
+      if (row !== undefined || legendChars(r) > legendLimits.chars) return r;
       legendResults.set(key, r);
       let chars = 0; for (const v of legendResults.values()) chars += legendChars(v);
-      while (legendResults.size > 1 && (legendResults.size > LEGEND_LRU || chars > LEGEND_CACHE_CHARS)) { const k = legendResults.keys().next().value; chars -= legendChars(legendResults.get(k)); legendResults.delete(k); }
+      while (legendResults.size > 1 && (legendResults.size > LEGEND_LRU || chars > legendLimits.chars)) { const k = legendResults.keys().next().value; chars -= legendChars(legendResults.get(k)); legendResults.delete(k); }
       return r;
     }).finally(() => { legendQueued--; legendInflight.delete(key); });
     legendInflight.set(key, p);
@@ -1730,15 +1735,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     if (op === 'handles') {
       const x = r.rows.find(y => y.id === row);
       if (!x) bad('row not found: ' + row);
+      if (x.handles_text_omitted) { const one = await legendResult(d, req2, row); return reply(res, 200, { row: one.row, count: one.count, handles: one.handles, truncated: one.truncated }); }
       const handles = x.handles_text ? x.handles_text.split('\n') : [];
       return reply(res, 200, { row: x.id, count: x.handles_count || 0, handles, truncated: (x.handles_count || 0) > handles.length });
     }
     const rows = r.rows.map(x => {
       if (!x.sample) return { ...x, handles_count: 0, qty: null, qty_unit: null, flags: null };
-      const { totals, cross, handles_text, nested_auto, anonymous_block, ...rest } = x, g = selectionGates(totals);
+      const { totals, cross, handles_text, handles_text_omitted, unplaced, nested_auto, anonymous_block, ...rest } = x, g = selectionGates(totals);
       return { ...rest, ...(nested_auto ? { nested_auto } : {}), used: totals.used, qty_unit: legend.QTY_UNIT[x.metric],
         flags: { incomplete: g.incomplete, dropped: totals.dropped, area_null: totals.area_null, approx: totals.approx, duplicates: g.duplicates, mixed: g.mixed,
-          cross_duplicates: cross.count, cross_rows: cross.rows, too_many: x.handles_count > MAX_HANDLES, empty: !totals.used, anonymous_block: !!anonymous_block } };
+          cross_duplicates: cross.count, cross_rows: cross.rows, too_many: x.handles_count > MAX_HANDLES, empty: !totals.used, anonymous_block: !!anonymous_block, unplaced } };
     });
     const extra = q.source === 'catalogue' ? { groups: r.groups, filtered: r.filtered, hidden: r.hidden, truncated: r.truncated } : {};
     return reply(res, 200, { source: q.source, units: d.units, max_rows: legend.MAX_ROWS, rows, ...extra });
