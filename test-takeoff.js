@@ -646,20 +646,26 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
     const tok = s => plain(M.labelTokens(s));
 
     // label cleaning: bound xref, CAD prefixes, noise words, lone layer numbers; TYPE 01 kept (as 1)
-    assert.deepStrictEqual(tok('PRJ$0$XR$0$LA-PAVING TYPE 01 HATCH'), ['#paving', 'type', '1'], where);
-    assert.deepStrictEqual(tok('A-LAWN_HTCH 2'), ['#lawn'], where);
+    assert.deepStrictEqual(tok('PRJ$0$XR$0$LA-PAVING TYPE 01 HATCH'), ['paving', '#paving', 'type', '1'], where);
+    assert.deepStrictEqual(tok('A-LAWN_HTCH 2'), ['lawn', '#lawn'], where);
     assert.deepStrictEqual(tok('CT-ROAD MARKING 3'), ['road', 'marking'], where);
     assert.deepStrictEqual(tok('L-TREES PATT'), ['tree'], where);
-    assert.deepStrictEqual(tok('S-PATT LINE'), [], where);
-    assert.deepStrictEqual(tok('بلاط نوع ٠١'), ['#paving', 'نوع', '1'], where + ' Arabic-Indic digits, نوع keeps its number');
+    assert.deepStrictEqual(tok('S-PATT HTCH'), [], where);
+    assert.deepStrictEqual(tok('S-PATT LINE'), ['line'], where + ' LINE is a word (fix round 1)');
+    // a letter after TYPE / نوع is kept even when it is a stop word ("TYPE A")
+    assert.deepStrictEqual(tok('KERB TYPE A'), ['kerb', '#kerb', 'type', 'a'], where);
+    assert.deepStrictEqual(plain(M.textTokens('a kerb of type a')), ['kerb', '#kerb', 'type', 'a'], where);
+    assert.deepStrictEqual(tok('بلاط نوع ٠١'), ['بلاط', '#paving', 'نوع', '1'], where + ' Arabic-Indic digits, نوع keeps its number');
     assert.deepStrictEqual(tok('ALUMINIUM BOXES'), ['aluminium', 'box'], where + ' plural es');
     assert.deepStrictEqual(tok('GLASS'), ['glass'], where + ' ss is not a plural');
     // Arabic: tashkeel, tatweel, alef forms, a leading ال, endings ات / ين / ة
     assert.deepStrictEqual(tok('الإنـــارات'), ['انار'], where);
     assert.deepStrictEqual(tok('إِنارة'), ['انار'], where);
     assert.deepStrictEqual(tok('المقاولين'), ['مقاول'], where);
-    assert.deepStrictEqual(plain(M.textTokens('Lay-on-back kerb / بردورة')), ['lay', 'back', '#kerb', '#kerb'], where);
-    assert.deepStrictEqual(M.suggestRows('S-PATT LINE', [row('Line marking', 'm')], 'open_length').length, 0, where + ' an empty label suggests nothing');
+    // a synonym adds its group token next to its words, never in place of them (fix round 1)
+    assert.deepStrictEqual(plain(M.textTokens('Lay-on-back kerb / بردورة')), ['lay', 'back', 'kerb', '#kerb', 'بردور', '#kerb'], where);
+    assert.deepStrictEqual(plain(M.textTokens('Street light pole / عمود انارة')), ['street', 'light', '#light_pole', 'pole', 'عمود', '#light_pole', 'انار'], where);
+    assert.deepStrictEqual(M.suggestRows('S-PATT HTCH', [row('Hatch marking', 'm')], 'open_length').length, 0, where + ' an empty label suggests nothing');
 
     // «عمود إنارة» ↔ "Street light pole / عمود انارة" (a count → nr)
     const poles = [row('Kerb stone 150x300 / بردورة', 'm'), row('Street light pole / عمود انارة', 'nr'), row('Light fittings / وحدات انارة', 'nr'), row('Planting / زراعة', 'm2')];
@@ -676,7 +682,7 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
     // synonyms: "Lay-on-back curb" takes the kerb row only because kerb / curb are one word (without them "edge" would win)
     const lob = [row('Lay-on-back edge', 'm'), row('Lay-on-back kerb / بردورة', 'm')];
     r = sug('Lay-on-back curb', lob, 'open_length');
-    assert.deepStrictEqual(r.map(s => s.d), ['Lay-on-back kerb / بردورة', 'Lay-on-back edge'], where); assert.strictEqual(r[0].score, 1, where);
+    assert.deepStrictEqual(r.map(s => s.d), ['Lay-on-back kerb / بردورة', 'Lay-on-back edge'], where); assert.ok(r[0].score > r[1].score, where + ' ' + r[0].score + ' > ' + r[1].score);
     // mixed rows: an English label and an Arabic label find the same row
     const inter = [row('Asphalt wearing course 50mm / طبقة اسفلت', 'm2'), row('Interlock paving 80mm grey / بلاط انترلوك رمادي', 'm2'), row('Lawn / نجيل', 'm2')];
     for (const l of ['INTERLOCK', 'إنترلوك', 'L-INTERLOCK PAVING 2', 'البلاط الإنترلوك']) assert.strictEqual(top(l, inter, 'area')[0], inter[1].description, where + ' ' + l);
@@ -690,8 +696,27 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
     assert.deepStrictEqual(top('INTERLOK', inter, 'area'), [inter[1].description], where + ' misspelling');
     assert.deepStrictEqual(top('TREES', inter, 'area'), [], where + ' nothing in common: no suggestion');
 
+    // fix round 1: a phrase synonym keeps its words: «أعمدة الإنارة», «عمود», «غرفة» find their rows
+    const street = [row('Light fittings / وحدات انارة', 'nr'), row('Street light pole / عمود انارة', 'nr'), row('Manhole / غرفة تفتيش', 'nr'), row('Pole foundation', 'nr')];
+    assert.strictEqual(top('أعمدة الإنارة', street, 'count')[0], 'Street light pole / عمود انارة', where + ' plural phrase');
+    assert.strictEqual(top('عمود', street, 'count')[0], 'Street light pole / عمود انارة', where + ' one word of a phrase');
+    assert.strictEqual(top('غرفة', street, 'count')[0], 'Manhole / غرفة تفتيش', where + ' one word of a phrase');
+    // R13 floor: a trigram-only row needs a label word of ≥ 5 letters; "Roadway lighting" (nr) is not put above the exact
+    // incompatible "Road" (m) for a count
+    r = sug('ROAD', [row('Roadway lighting', 'nr'), row('Road', 'm')], 'count');
+    assert.deepStrictEqual(r.map(s => [s.d, s.compat]), [['Road', 'incompatible']], where + ' ROAD');
+    assert.deepStrictEqual(top('ROAD', [row('Roadway lighting', 'nr')], 'count'), [], where + ' ROAD alone');
+    // a trigram-only row below 0.25 is left out even with a long label word
+    assert.deepStrictEqual(top('INTERNATIONAL', [row('Interlock', 'm2')], 'area'), [], where + ' weak trigram match');
+    // TYPE A ≠ type B ≠ type
+    assert.deepStrictEqual(top('KERB TYPE A', [row('Kerb type', 'm'), row('Kerb type B', 'm'), row('Kerb type A', 'm')], 'open_length')[0], 'Kerb type A', where + ' TYPE A');
+    r = sug('KERB TYPE A', [row('Kerb type', 'm')], 'open_length');
+    assert.ok(r[0].score < 1, where + ' "Kerb type" is not an exact match for KERB TYPE A: ' + r[0].score);
+    // null entries are skipped, not a crash; indices still point into the caller's list
+    assert.deepStrictEqual(sug('KERB', [null, row('Kerb', 'm'), undefined, 7], 'open_length').map(s => s.i), [1], where + ' null rows');
+
     // units: an m² row is never first for a count, even with the higher score; unknown before incompatible; ls never
-    const units = [row('Manhole cover / غطاء غرفة تفتيش', 'm2'), row('Manhole / غرفة تفتيش', 'L.S'), row('Manhole cover heavy duty', 'set'), row('Manholes, covers and frames', 'No.')];
+    const units = [row('Manhole cover', 'm2'), row('Manhole / غرفة تفتيش', 'L.S'), row('Manhole cover heavy duty', 'set'), row('Manholes, covers and frames', 'No.')];
     r = sug('MANHOLE COVER', units, 'count');
     assert.deepStrictEqual(r.map(s => [s.i, s.compat, s.unit]), [[3, 'compatible', 'nr'], [2, 'unknown', null], [0, 'incompatible', 'm2']], where);
     assert.ok(r[2].score > r[0].score, where + ' the m2 row scores higher but comes last');
