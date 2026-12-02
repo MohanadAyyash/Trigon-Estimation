@@ -124,6 +124,21 @@ table.layers .blk { white-space: nowrap; margin-bottom: 2px; }
 tr.selected td { font-weight: 600; background: var(--info-bg); }
 .lk-form { background: var(--soft); border: 1px dashed var(--line); border-radius: var(--r); padding: 8px 12px; }
 .lk-form h3 { margin-top: 0; }
+/* quantities by legend (batch 5): one line per legend row, its number in the colour of its matches on the drawing */
+.lg-panel { margin-top: 10px; }
+.lg-panel table.lg-rows td { vertical-align: middle; }
+.lg-panel tr.lg-on td.lg-no { box-shadow: inset 3px 0 0 var(--brand); }
+[dir=rtl] .lg-panel tr.lg-on td.lg-no { box-shadow: inset -3px 0 0 var(--brand); }
+.lg-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 4px; border-radius: 10px; color: #fff; font-weight: 700; font-size: 11px; cursor: zoom-in; }
+.lg-swatch { vertical-align: middle; }
+.lg-sig { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+.lg-label { width: 11em; }
+.lg-rowsel { width: 16em; }
+.lg-sample { min-width: 9em; }
+.lg-panel td.lg-qty { white-space: nowrap; }
+.lg-flag { cursor: help; margin-bottom: 2px; }
+.lg-confirm .field.check { margin-top: 4px; }
+.lg-new-row { margin-top: 6px; }
 .dw-warnings > summary { cursor: pointer; font-weight: 600; color: var(--yellow); }
 .dw-warnings li { margin: 3px 0; }
 

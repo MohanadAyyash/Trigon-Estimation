@@ -1,5 +1,6 @@
 // Browser UI: static files, i18n key coverage, Playwright smoke (skipped when playwright is not installed): node --no-warnings test-ui.js
-// UI_SCREENSHOT=/path/to/file.png saves a screenshot of a tender's Summary tab.
+// UI_SCREENSHOT=/path/to/file.png saves a screenshot of a tender's Summary tab; LEGEND_SCREENSHOT one of the quantities-by-legend
+// panel (deviceScaleFactor 2).
 const fs = require('fs'), os = require('os'), path = require('path'), assert = require('assert');
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'est-ui-'));
 process.env.ERP_SYNC_DISABLED = '1';
@@ -2047,6 +2048,250 @@ server.listen(0, async () => {
       assert.deepStrictEqual(exa.hook.head.draft, null, 'approved: no draft label');
       assert.deepStrictEqual(exa.hook.legend, xs.map(({ id, ...x }) => x), 'approved: legend = list');
       await page.click('#tv-close');
+    }
+
+    // ---- batch 5 Task 5: quantities by legend (read the legend box, pick a sample, the catalogue; save; stale; gates) ----
+    {
+      const LF = require('./test/fixtures/make-legend.js'), E = LF.UI_LEGEND_EXPECT, PAL = ['#d81b60', '#00897b', '#f57c00', '#3949ab', '#7cb342', '#8e24aa'];
+      const e0 = errors.length;
+      const lt = (await ok(call('POST', 'tenders', { ...info, title: 'Test UI Legend' }, admin), 'legend tender')).id;
+      const addRow = async (no, description, unit) => (await ok(call('POST', `tenders/${lt}/rows`, { no, description, unit }, admin), 'row ' + no)).id;
+      const rPole = await addRow('1', 'Street light pole / عمود انارة', 'nr'), rPave = await addRow('2', 'Interlock paving 80mm grey / بلاط انترلوك', 'm2');
+      const rKerb = await addRow('3', 'Precast kerb stone / بردورة', 'm'), rAsph = await addRow('4', 'Asphalt wearing course / اسفلت', 'm2');
+      const rOdd = await addRow('5', 'Kerb painting', 'm2');
+      const up = await fetch(`${base}tenders/${lt}/drawings?name=site`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', cookie: admin }, body: LF.uiLegendDxf() });
+      assert.strictEqual(up.status, 202, 'legend drawing upload');
+      const ld = (await up.json()).id;
+      for (const t0 = Date.now(); db.prepare('SELECT status FROM drawings WHERE id=?').get(ld).status === 'parsing';) {
+        if (Date.now() - t0 > 10000) throw new Error('still parsing'); await new Promise(f => setTimeout(f, 20));
+      }
+      await ok(call('PUT', `drawings/${ld}/units`, { units: 'm' }, admin), 'legend units');
+      const DL = `#drawings[data-tender="${lt}"]`;
+      const at = (x, y) => page.evaluate(([x, y]) => { const v = window.__tvViewer, [sx, sy] = TV.toScreen(v.view(), x, y), r = v.canvas.getBoundingClientRect(); return [r.left + sx, r.top + sy]; }, [x, y]);
+      const drag = async (a, b) => {
+        await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+        const p0 = await at(...a), p1 = await at(...b);
+        await page.mouse.move(p0[0], p0[1]); await page.mouse.down(); await page.mouse.move((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2); await page.mouse.move(p1[0], p1[1]); await page.mouse.up();
+        await frame();
+      };
+      // the table as shown: [id, label, qty]
+      const lines = () => page.$$eval('#lg-rows tbody tr[data-row]', trs => trs.map(tr => [tr.getAttribute('data-row'),
+        (tr.querySelector('.lg-label') ? tr.querySelector('.lg-label').value : tr.querySelector('.lg-label-text').textContent), tr.querySelector('.lg-qty').textContent.trim()]));
+      const marksDone = async () => { await page.waitForSelector('#lg-panel[data-marks="done"]'); await frame(); };
+      const qtyOf = id => page.textContent(`#lg-rows tr[data-row="${id}"] .lg-qty`).then(x => x.trim());
+      const waitQty = (id, q) => page.waitForFunction(([id, q]) => { const e = document.querySelector(`#lg-rows tr[data-row="${id}"] .lg-qty`); return e && e.textContent.trim() === q; }, [id, q]);
+      const pick = (id, rowId) => page.selectOption(`#lg-rows tr[data-row="${id}"] .lg-rowsel`, String(rowId));
+      const rowQty = async id => (await call('GET', `tenders/${lt}/rows`, null, admin)).j.find(r => r.id === id).qty;
+      // the visible canvas pixel at a world point (device px = CSS px here: deviceScaleFactor 1)
+      const pixel = (x, y) => page.evaluate(([x, y]) => { const v = window.__tvViewer, [sx, sy] = TV.toScreen(v.view(), x, y);
+        return Array.from(v.canvas.getContext('2d').getImageData(Math.floor(sx), Math.floor(sy), 1, 1).data); }, [x, y]);
+      const hex = c => [1, 3, 5].map(k => parseInt(c.slice(k, k + 2), 16));
+      const near = (a, b, msg) => assert.ok(b.every((v, i) => Math.abs(a[i] - v) <= 8), msg + ': ' + JSON.stringify(a) + ' ≈ ' + JSON.stringify(b));
+      const previews = [];
+      page.on('request', r => { if (/\/legend\/preview$/.test(r.url())) previews.push(r.postDataJSON()); });
+
+      await page.goto(`${origin}/#/tender/${lt}/drawings/${ld}`);
+      await page.waitForSelector(`${DL} #tv-panel[data-drawing="${ld}"] #tv-open`);
+      await page.click(DL + ' #tv-open');
+      await page.waitForSelector(DL + ' #tv-canvas[data-ready="1"]');
+      await page.click('#tv-legend');
+      await page.waitForSelector('#lg-panel');
+      // 1. read the legend box: drag a box around it with the mouse
+      await page.click('#lg-src-box');
+      assert.strictEqual((await page.textContent('#lg-status')).trim(), I18N.en.lg_drag_box, 'asks for the box');
+      await drag([998, 33], [1099, 99]);
+      await page.waitForSelector('#lg-rows tbody tr[data-row="b4"]');
+      assert.ok(await page.isHidden('#lg-cat-ctl'), 'no catalogue search for a legend box');
+      assert.deepStrictEqual(await lines(), [['b1', 'LIGHT POLE', E.lp + ' nr'], ['b2', 'INTERLOCK PAVING', E.paving + '.00 m2'], ['b3', 'KERB', E.kerb + '.00 m'], ['b4', 'أسفلت طرق', '2,700.00 m2']], 'the 4 legend lines with their quantities');
+      // the samples: block name; hatch pattern with its colour swatch; layer (last $0$ segment) and linetype; the closed
+      // outline offers both of its metrics
+      const sample = id => page.textContent(`#lg-rows tr[data-row="${id}"] .lg-sample`);
+      assert.ok((await sample('b1')).includes('Block: LP'), 'block sample');
+      assert.ok((await sample('b2')).includes('Hatch: AR-CONC') && (await sample('b2')).includes('PAVING') && !(await sample('b2')).includes('$0$'), 'hatch sample, short layer name');
+      assert.strictEqual(await page.getAttribute('#lg-rows tr[data-row="b2"] .lg-swatch', 'title'), 'aci:8', 'the hatch colour swatch');
+      assert.ok((await sample('b3')).includes('Line: KERB · DASHED'), 'line sample');
+      assert.deepStrictEqual(await page.$$eval('#lg-rows tr[data-row="b4"] .lg-metric option', os => os.map(o => o.value)), ['area', 'closed_perimeter'], 'closed: area or perimeter');
+      assert.strictEqual(await page.$('#lg-rows tr[data-row="b3"] .lg-metric'), null, 'a line has one metric');
+      assert.deepStrictEqual(await page.$$eval('#lg-rows tbody tr[data-row] .lg-count', x => x.map(e => e.textContent)), ['3', '2', '2', '2'], 'elements per line');
+      // suggestions first, with their score; an incompatible unit is marked (and never chosen for the user)
+      const sugg = await page.$$eval('#lg-rows tr[data-row="b3"] .lg-sugg-opt', os => os.map(o => [o.value, o.getAttribute('data-compat'), Number(o.getAttribute('data-score')), o.textContent]));
+      assert.deepStrictEqual(sugg.map(x => [Number(x[0]), x[1]]), [[rKerb, 'compatible'], [rOdd, 'incompatible']], 'kerb suggestions: the m row first, the m2 row marked');
+      assert.ok(sugg.every(x => x[2] > 0 && x[3].includes(' %')) && sugg[1][3].includes(I18N.en.lg_unit_mismatch), 'scores shown: ' + JSON.stringify(sugg));
+      assert.deepStrictEqual(await page.$$eval('#lg-rows .lg-rowsel', ss => ss.map(s => s.value)), ['', '', '', ''], 'no row chosen for the user');
+      // 2. on the drawing: each included line's matches in its colour (the kerb line in line 3's colour)
+      await marksDone();
+      assert.deepStrictEqual(await page.evaluate(() => window.__tvViewer.marks()), [{ n: 3, colour: PAL[0] }, { n: 2, colour: PAL[1] }, { n: 2, colour: PAL[2] }, { n: 2, colour: PAL[3] }], 'marks per line');
+      await page.mouse.move(5, 5); await frame();   // no hover outline over the pixel
+      near(await pixel(150, 0), hex(PAL[2]), 'a matched kerb in line 3\'s colour');
+      const kerbOff = await pixel(20, 200);   // K3: a solid KERB line, not matched
+      assert.ok(!hex(PAL[2]).every((v, i) => Math.abs(kerbOff[i] - v) <= 30), 'an unmatched kerb is not highlighted: ' + JSON.stringify(kerbOff));
+      // clicking a line zooms to its matches
+      const scale0 = await page.evaluate(() => window.__tvViewer.view().scale);
+      await page.click('#lg-rows tr[data-row="b2"] .lg-badge'); await frame();
+      const z = await page.evaluate(() => { const v = window.__tvViewer, r = v.canvas.getBoundingClientRect(), a = TV.toScreen(v.view(), 400, 100), b = TV.toScreen(v.view(), 440, 110); return { s: v.view().scale, a, b, w: r.width, h: r.height }; });
+      assert.ok(z.s > scale0 * 3 && [z.a, z.b].every(p => p[0] >= 0 && p[0] <= z.w && p[1] >= 0 && p[1] <= z.h), 'zoomed to the paving: ' + JSON.stringify(z));
+      await page.click('#tv-fit');
+      // 3. the metric of a closed outline: a new read-only preview (override); back to area
+      await page.selectOption('#lg-rows tr[data-row="b4"] .lg-metric', 'closed_perimeter');
+      await waitQty('b4', '260.00 m');
+      assert.deepStrictEqual(previews[previews.length - 1].overrides, { b4: { metric: 'closed_perimeter' } }, 'metric sent as an override');
+      await page.selectOption('#lg-rows tr[data-row="b4"] .lg-metric', 'area');
+      await waitQty('b4', '2,700.00 m2');
+      // the signature: "match colour" off takes the red paving too; on again
+      await page.uncheck('#lg-rows tr[data-row="b2"] .lg-sig-color');
+      await waitQty('b2', '250.00 m2');
+      assert.deepStrictEqual(previews[previews.length - 1].overrides.b2.signature, { pattern: 'AR-CONC', gradient: false, layer: 'PRJ$0$XR$0$PAVING' }, 'colour left out of the signature');
+      await page.check('#lg-rows tr[data-row="b2"] .lg-sig-color');
+      await waitQty('b2', '200.00 m2');
+      // 4. pick the rows; the units change before the save: a stale save redraws the table with the fresh numbers
+      await pick('b1', rPole); await pick('b2', rPave); await pick('b3', rKerb); await pick('b4', rAsph);
+      await ok(call('PUT', `drawings/${ld}/units`, { units: 'cm' }, admin), 'units cm');
+      await page.click('#lg-save');
+      await page.waitForSelector('#lg-stale');
+      await waitQty('b3', '3.70 m');
+      assert.strictEqual((await page.textContent('#lg-stale')).trim(), I18N.en.lg_stale, 'the stale note');
+      assert.deepStrictEqual(await page.$$eval('#lg-rows .lg-rowsel', ss => ss.map(s => Number(s.value))), [rPole, rPave, rKerb, rAsph], 'the choices stay');
+      assert.strictEqual((await call('GET', `tenders/${lt}/measurements`, null, admin)).j.measurements.length, 0, 'nothing saved');
+      await ok(call('PUT', `drawings/${ld}/units`, { units: 'm' }, admin), 'units m');
+      await page.click('#lg-save');
+      await waitQty('b3', '370.00 m');
+      await page.click('#lg-save');
+      await page.waitForSelector('#lg-saved');
+      // the take-off quantities equal the preview; the legend text is the label
+      assert.deepStrictEqual([await rowQty(rPole), await rowQty(rPave), await rowQty(rKerb), await rowQty(rAsph)], [E.lp, E.paving, E.kerb, E.asphalt], 'take-off quantities = preview');
+      const ms = (await call('GET', `tenders/${lt}/measurements`, null, admin)).j.measurements;
+      assert.deepStrictEqual(ms.map(m => [m.row_id, m.tool, m.metric, m.label, m.qty]).sort((a, b) => a[0] - b[0]), [[rPole, 'dxf_selection', 'count', 'LIGHT POLE', 3], [rPave, 'dxf_selection', 'area', 'INTERLOCK PAVING', 200],
+        [rKerb, 'dxf_selection', 'open_length', 'KERB', 370], [rAsph, 'dxf_selection', 'area', 'أسفلت طرق', 2700]], 'saved measurements');
+      assert.ok(await page.$(`${DL} #dw-measurements tr[data-measurement="${ms[0].id}"]`), 'the measurement list refreshed');
+      assert.deepStrictEqual(await page.$$eval('#lg-rows .lg-rowsel', ss => ss.map(s => s.value)), ['', '', '', ''], 'the choices go after a save');
+      // 5. a gate: the kerb again on the same row → the overlap check on line 3; confirm, then save
+      await pick('b3', rKerb);
+      await page.click('#lg-save');
+      await page.waitForSelector('#lg-rows tr[data-row="b3"] .lg-cf[data-gate="overlap"]');
+      assert.strictEqual(await page.$$eval('#lg-rows .lg-cf', x => x.length), 1, 'only line 3 asks');
+      assert.strictEqual(await rowQty(rKerb), E.kerb, 'nothing saved before the confirmation');
+      await page.check('#lg-rows tr[data-row="b3"] .lg-cf[data-gate="overlap"]');
+      await page.click('#lg-save');
+      await page.waitForSelector('#lg-saved');
+      assert.strictEqual(await rowQty(rKerb), 2 * E.kerb, 'confirmed and saved');
+      // 6. a new take-off row from a line (the row form, prefilled), then chosen
+      await page.selectOption('#lg-rows tr[data-row="b1"] .lg-rowsel', 'new');
+      assert.strictEqual(await page.inputValue('#lg-nr-desc'), 'LIGHT POLE', 'description from the legend text');
+      assert.strictEqual(await page.inputValue('#lg-nr-unit'), 'nr', 'unit from the metric');
+      await page.fill('#lg-nr-no', '9'); await page.click('#lg-nr-add');
+      await page.waitForFunction(() => { const s = document.querySelector('#lg-rows tr[data-row="b1"] .lg-rowsel'); return s && s.value && s.value !== 'new'; });
+      const newRow = (await call('GET', `tenders/${lt}/rows`, null, admin)).j.find(r => r.no === '9');
+      assert.ok(newRow && newRow.description === 'LIGHT POLE' && newRow.unit === 'nr' && newRow.source === 'takeoff', 'take-off row made');
+      assert.strictEqual(Number(await page.inputValue('#lg-rows tr[data-row="b1"] .lg-rowsel')), newRow.id, 'and chosen');
+      await page.selectOption('#lg-rows tr[data-row="b1"] .lg-rowsel', '');
+
+      // 7. the catalogue: debounced search (one preview for the typed word), zero rows hidden, a minimum
+      await page.click('#lg-src-cat');
+      await page.waitForSelector('#lg-rows tbody tr[data-row^="c"]');
+      assert.ok(await page.isVisible('#lg-search'), 'the catalogue has its search');
+      assert.ok((await page.textContent('#lg-cat-info')).includes('groups shown'), 'catalogue counts');
+      const n0 = previews.length;
+      await page.type('#lg-search', 'kerb', { delay: 40 });
+      await page.waitForFunction(() => document.querySelectorAll('#lg-rows tbody tr[data-row]').length === 2);
+      await page.waitForTimeout(400);
+      assert.deepStrictEqual(previews.slice(n0).map(q => q.filter), ['kerb'], 'one search for the word typed');
+      assert.deepStrictEqual((await lines()).map(x => [x[1], x[2]]), [['KERB', '380.00 m'], ['KERB', '40.00 m']], 'the kerb groups');
+      await page.fill('#lg-minqty', '100');
+      await page.waitForFunction(() => document.querySelectorAll('#lg-rows tbody tr[data-row]').length === 1);
+      assert.strictEqual(previews[previews.length - 1].minQty, 100, 'minimum sent');
+      // 8. a sample: the legend's own sample is counted until an exclude area leaves it out
+      await page.click('#lg-src-pick');
+      await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+      const [kx, ky] = await at(150, 0); await page.mouse.click(kx, ky);
+      await waitQty('s1', '380.00 m');
+      assert.ok(await page.isVisible('#lg-sample-hint .warn'), 'asks for an exclude area');
+      await page.click('#lg-sample-excl');
+      await drag([998, 33], [1099, 99]);
+      await waitQty('s1', '370.00 m');
+      assert.ok(!(await page.$('#lg-sample-hint .warn')), 'no hint once excluded');
+      assert.strictEqual(await page.$$eval('#lg-excl .lg-excl-tag', x => x.length), 1, 'one exclude area');
+
+      // 9. busy (429): retried quietly, a hint from the 3rd try; the flags the server gives explained in words (the reply
+      // of this one search carries them on lines 1 and 3: unplaced, nested_auto, anonymous_block, a cross-row duplicate)
+      let n429 = 0;
+      await page.route('**/legend/preview', async route => {
+        if (n429 < 3) { n429++; return route.fulfill({ status: 429, contentType: 'application/json', body: JSON.stringify({ error: 'busy, try again' }) }); }
+        const resp = await route.fetch(), j = await resp.json();
+        Object.assign(j.rows[0].flags, { unplaced: 2, anonymous_block: true }); j.rows[0].nested_auto = true;
+        Object.assign(j.rows[2].flags, { cross_duplicates: 1, cross_rows: ['b4'] });
+        return route.fulfill({ response: resp, json: j });
+      });
+      await page.click('#lg-src-box');
+      await drag([998, 33], [1099, 99]);
+      await page.waitForSelector('#lg-busy:not([hidden])');
+      await page.waitForSelector('#lg-rows tbody tr[data-row="b4"]');
+      assert.ok(await page.isHidden('#lg-busy'), 'the hint goes with the answer');
+      assert.strictEqual(n429, 3, 'three busy answers, then the result');
+      await page.unroute('**/legend/preview');
+      const chips = await page.$$eval('#lg-rows tr[data-row="b1"] .lg-flag', x => x.map(e => [e.getAttribute('data-flag'), e.textContent, e.title]));
+      assert.deepStrictEqual(chips.map(x => x[0]), ['unplaced', 'nested_auto', 'anonymous_block'], 'line 1 checks');
+      assert.deepStrictEqual(chips.map(x => x[2]), [I18N.en.lg_fx_unplaced, I18N.en.lg_fx_nested_auto, I18N.en.lg_fx_anonymous], 'each check explained');
+      assert.strictEqual(chips[0][1], 'no position: 2', 'unplaced count');
+      assert.strictEqual(await page.textContent('#lg-rows tr[data-row="b3"] .lg-flag[data-flag="cross"]'), 'also in line 4', 'the other line by its number');
+      assert.deepStrictEqual(await page.$$eval('#lg-flags-help li', x => x.map(e => e.getAttribute('data-flag'))), ['unplaced', 'cross', 'nested_auto', 'anonymous_block'], 'what the checks mean');
+
+      // 10. screenshot (deviceScaleFactor 2): the legend read, lines highlighted in their colours, a row chosen
+      if (process.env.LEGEND_SCREENSHOT) {
+        const ctx2 = await browser.newContext({ viewport: { width: 1360, height: 1000 }, deviceScaleFactor: 2 });
+        await ctx2.addCookies(await page.context().cookies());
+        const p2 = await ctx2.newPage();
+        p2.on('console', m => { if (m.type() === 'error') errors.push(m.text()); }); p2.on('pageerror', e => errors.push(String(e)));
+        await p2.goto(`${origin}/#/tender/${lt}/drawings/${ld}`);
+        await p2.click(DL + ' #tv-open'); await p2.waitForSelector(DL + ' #tv-canvas[data-ready="1"]');
+        await p2.click('#tv-legend'); await p2.click('#lg-src-box');
+        await p2.locator('#tv-canvas').scrollIntoViewIfNeeded();
+        const at2 = (x, y) => p2.evaluate(([x, y]) => { const v = window.__tvViewer, [sx, sy] = TV.toScreen(v.view(), x, y), r = v.canvas.getBoundingClientRect(); return [r.left + sx, r.top + sy]; }, [x, y]);
+        const a = await at2(998, 33), b = await at2(1099, 99);
+        await p2.mouse.move(a[0], a[1]); await p2.mouse.down(); await p2.mouse.move(b[0], b[1], { steps: 4 }); await p2.mouse.up();
+        await p2.waitForSelector('#lg-panel[data-marks="done"]');
+        await p2.selectOption('#lg-rows tr[data-row="b3"] .lg-rowsel', String(rKerb));
+        await p2.waitForSelector('#lg-panel[data-marks="done"]');
+        await p2.mouse.move(5, 5);
+        await p2.evaluate(() => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))));
+        await p2.locator('#tv-panel').screenshot({ path: process.env.LEGEND_SCREENSHOT });
+        await ctx2.close();
+      }
+
+      // 11. approved: read only, the preview works, no row pickers and no Save
+      db.prepare("UPDATE tenders SET status='approved', frozen=(SELECT frozen FROM tenders WHERE id=?) WHERE id=?").run(full, lt);
+      await page.goto(`${origin}/#/tender/${lt}/drawings/${ld}`); await page.reload();
+      await page.waitForSelector(`${DL} #tv-panel[data-drawing="${ld}"] #tv-open`);
+      await page.click(DL + ' #tv-open'); await page.waitForSelector(DL + ' #tv-canvas[data-ready="1"]');
+      await page.click('#tv-legend'); await page.click('#lg-src-box');
+      await drag([998, 33], [1099, 99]);
+      await page.waitForSelector('#lg-rows tbody tr[data-row="b4"]');
+      assert.deepStrictEqual((await lines()).map(x => x[2]), [E.lp + ' nr', E.paving + '.00 m2', E.kerb + '.00 m', '2,700.00 m2'], 'approved: the preview works');
+      assert.ok(await page.isVisible('#lg-read-only'), 'approved: says read only');
+      assert.ok(!(await page.$('#lg-save')) && !(await page.$('.lg-rowsel')) && !(await page.$('.lg-label')), 'approved: no Save, no row pickers');
+      await marksDone();
+      assert.strictEqual((await page.evaluate(() => window.__tvViewer.marks())).length, 4, 'approved: the matches highlighted');
+      // 12. Arabic
+      await page.evaluate(() => localStorage.setItem('est_lang', 'ar'));
+      await page.reload();
+      await page.waitForSelector(`${DL} #tv-panel[data-drawing="${ld}"] #tv-open`);
+      await page.click(DL + ' #tv-open'); await page.waitForSelector(DL + ' #tv-canvas[data-ready="1"]');
+      assert.strictEqual((await page.textContent('#tv-legend')).trim(), I18N.ar.lg_open, 'Arabic button');
+      await page.click('#tv-legend'); await page.click('#lg-src-box');
+      assert.strictEqual((await page.textContent('#lg-status')).trim(), I18N.ar.lg_drag_box, 'Arabic prompt');
+      await drag([998, 33], [1099, 99]);
+      await page.waitForSelector('#lg-rows tbody tr[data-row="b4"]');
+      assert.strictEqual((await page.textContent('#lg-panel h3')).trim(), I18N.ar.lg_title, 'Arabic title');
+      assert.ok((await page.textContent('#lg-rows thead')).includes(I18N.ar.lg_col_qty), 'Arabic headings');
+      assert.ok((await page.textContent('#lg-rows tr[data-row="b1"] .lg-sample')).includes(I18N.ar.lg_k_block), 'Arabic sample kind');
+      assert.strictEqual(await page.getAttribute('#lg-rows tr[data-row="b4"] .lg-label-text', 'dir'), 'auto', 'legend text isolated');
+      assert.strictEqual((await page.textContent('#lg-rows tr[data-row="b4"] .lg-label-text')).trim(), 'أسفلت طرق', 'Arabic legend text');
+      await page.click('#tv-close');
+      await page.evaluate(() => localStorage.setItem('est_lang', 'en'));
+      await page.reload(); await page.waitForFunction(() => document.dir === 'ltr');
+      // the refusals this block caused on purpose (stale and gate 409s, the busy 429s) are logged by the browser: nothing else
+      const mine = errors.splice(e0);
+      assert.deepStrictEqual(mine.filter(x => !/^Failed to load resource: the server responded with a status of (409|429)/.test(x)), [], 'no other console errors');
+      assert.deepStrictEqual(mine.map(x => /status of (\d+)/.exec(x)[1]).sort(), ['409', '409', '409', '429', '429', '429'], 'two stale saves, one gate, three busy answers');
     }
 
     // other screens

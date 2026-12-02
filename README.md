@@ -47,6 +47,15 @@ netsh advfirewall firewall add rule name="Trigon Estimation 3100" dir=in action=
 - **القياس اليدوي (PDF والصور وDXF):** خط، مسار، مساحة (مع «فتحة» للخصم داخلها)، مستطيل، عدّ. «تراجع نقطة» يحذف آخر نقطة، وEnter أو النقر المزدوج للإنهاء، وEsc للإلغاء. على DXF يلتقط «الالتقاط» الرؤوس الحقيقية بدقة؛ على PDF والصور يبقي Shift الخط أفقياً أو عمودياً. القيمة أثناء الرسم **معاينة**؛ الكمية المحفوظة يحسبها الخادم. «إنهاء» يفتح نموذج الربط نفسه (البند، العرض، العمق، المعامل، الخصم). قائمة القياسات تعرض المعادلة («طول 350.00 نقطة × 0.05 م/نقطة = 17.50 م») والمعايرة المستعملة، ويمكن تعديل القياس أو حذفه. العدّ على PDF والصور لا يحتاج معايرة.
 - **النسخ الاحتياطي:** ملفات المخططات في `data\drawings` وتُنسخ يومياً إلى `data\backups\drawings` (انظر «النسخ الاحتياطي» أدناه).
 
+### كميات حسب الليجند
+على مخطط DXF مؤكَّد الوحدات افتح العارض واضغط «كميات حسب الليجند…». لا يُحفظ شيء قبل أن تراجع الأسطر وتضغط حفظ.
+- **ثلاث طرق للبدء:** «قراءة مربع الليجند» (اسحب مربعاً حول الليجند: كل نص يُقرن بالعيّنة المجاورة له)، أو «اختيار عيّنة» (انقر عنصراً في المخطط)، أو «فهرس هذا المخطط» (كل مجموعات المخطط، مع بحث وأقل كمية؛ المجموعات ذات الكمية صفر لا تظهر).
+- **المناطق المستبعدة:** «إضافة منطقة مستبعدة» لإطار العنوان والتفاصيل بمقياس آخر. العناصر التي يقع مركزها داخل منطقة مستبعدة أو داخل مربع الليجند لا تُحسب. عند اختيار عيّنة يطلب التطبيق استبعاد الليجند حتى لا تُحسب عيّنته.
+- **الجدول:** لكل سطر رقم ولون (العناصر المطابقة تظهر بلونه ورقمه على المخطط، والنقر على السطر يكبّر عليها)، وخانة التضمين، ونص الليجند (يمكن تعديله)، والعيّنة (اسم البلوك، أو نقشة التهشير ولونها، أو الطبقة ونوع الخط واللون) مع «مطابقة اللون» و«مطابقة الطبقة»، والقياس (مساحة أو محيط للشكل المغلق)، وعدد العناصر، والكمية ووحدتها، والتحققات (مع شرحها)، وبند القياس.
+- **بند القياس:** البنود المقترحة من نص الليجند تظهر أولاً مع نسبة التطابق، والبند الذي لا تناسب وحدته يُعلَّم. لا يُختار بند تلقائياً. «بند قياس جديد…» ينشئ بنداً من نص السطر.
+- **الحفظ:** «حفظ الأسطر المختارة» يحفظ كل سطر كقياس تحديد بالكمية المعروضة نفسها. إذا تغيّر المخطط منذ المعاينة يُعرض الجدول بالأرقام الجديدة لمراجعتها. إذا احتاج سطر تأكيداً (تكرار، جزء مقيس من قبل، كمية ناقصة، وحدة غير معروفة) تظهر خانات التأكيد على ذلك السطر.
+- **للقراءة فقط:** على مناقصة معتمدة ولدور المشاهد تعمل المعاينة ولا يظهر الحفظ.
+
 ### تغيير الوحدات
 على مخطط DXF فيه قياسات اختر الوحدة الجديدة واضغط «تغيير الوحدات»: يظهر جدول «قبل / بعد» لكل قياس يتغيّر، ولا يتغيّر شيء قبل «اعتمد». إذا تغيّرت القياسات بين العرض والاعتماد يُعرض الجدول من جديد لمراجعته. لا تتغيّر كمية العميل في بنود الـ BOQ المستوردة أبداً.
 
@@ -120,6 +129,15 @@ The ERP database is opened read-only and only aggregates are taken from it (aver
 - **Calibration (PDF and images):** no length or area is shown before calibrating. Calibrate: click two points and type the real length between them. The scale is always shown under the drawing ("1 pt = … m"). Verify scale: a second known line shows the difference in %, in the warning colour above 1 %. Region: drag a rectangle, then calibrate inside it (details at another scale); a measurement uses the region its first point is in. Re-calibrating once measurements exist shows a before/after table and changes nothing until Apply.
 - **Measuring by hand (PDF, images and DXF):** Line, Polyline, Area (Hole subtracts a hole inside it), Rectangle, Count. Undo point removes the last point, Enter or a double-click finishes, Esc cancels. On a DXF, Snap catches the true vertices exactly; on a PDF or an image, Shift keeps the line horizontal or vertical. The value while drawing is a **preview**; the saved quantity is computed by the server. Finish opens the same link form (row, width, depth, factor, deduction). The measurement list shows the formula ("length 350.00 pt × 0.05 m/pt = 17.50 m") and the calibration used; a measurement can be edited or deleted. A count on a PDF or an image needs no calibration.
 - **Backup:** the drawing files live in `data\drawings` and are copied daily to `data\backups\drawings` (see Backups below).
+
+### Quantities by legend
+On a DXF with confirmed units, open the viewer and press Quantities by legend…. Nothing is saved until you review the lines and press Save.
+- **Three ways in:** Read the legend box (drag a box around the legend: each text is paired with the sample beside it), Pick a sample (click an element of the drawing), or Catalogue of this drawing (every group of the drawing, with a search and a minimum quantity; groups with no quantity are not listed).
+- **Exclude areas:** Add an exclude area for the title block and details drawn at another scale. Elements whose centre lies in an exclude area or in the legend box are not counted. After a sample pick the app asks you to exclude the legend, so its own sample is not counted.
+- **The table:** each line has a number and a colour (its matches are drawn in that colour with that number on the drawing; click the line to zoom to them), an Include box, the legend text (editable), the sample (block name; hatch pattern and colour; or layer, linetype and colour) with "match colour" and "match layer", the measure (area or perimeter for a closed outline), the number of elements, the quantity with its unit, the checks (explained) and the take-off row.
+- **Take-off row:** rows suggested from the legend text come first with their match score; a row whose unit does not fit is marked. No row is ever chosen for you. New take-off row… makes a row from the line's text.
+- **Save:** Save the chosen lines saves each line as a selection measurement with exactly the quantity shown. If the drawing changed since the preview, the table is shown again with the fresh numbers to review. If a line needs a confirmation (duplicates, already measured on the row, incomplete, unknown unit), its confirm boxes appear on that line.
+- **Read only:** on an approved tender, and for viewers, the preview works and Save is not shown.
 
 ### Unit change
 On a DXF drawing that has measurements, pick the new unit and press Change units: a Before / After table lists every measurement that changes, and nothing changes until Apply. If the measurements changed between the table and Apply, the fresh table is shown to review again. The client quantity of an imported BOQ row never changes.

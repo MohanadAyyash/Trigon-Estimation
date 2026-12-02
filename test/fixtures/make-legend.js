@@ -74,4 +74,33 @@ function catalogueDxf() {
     ])]);
 }
 
-module.exports = { legendDxf, catalogueDxf, LEGEND_RECT, TITLE_RECT, LEGEND_EXPECT, dxf, sec, layer, tables, line, lwp, rect, insert, block, text, hatch };
+// uiLegendDxf(): the browser test's drawing (test-ui.js), in metres, every layer a bound-xref name (PRJ$0$XR$0$…, as an
+// xref bound into a site plan). A legend box at UI_LEGEND_RECT with 4 paired rows (top to bottom): block LP "LIGHT POLE" ·
+// hatch AR-CONC grey "INTERLOCK PAVING" · a DASHED line on KERB "KERB" · a closed polyline on ASPHALT «أسفلت طرق». The
+// drawing holds their matches (UI_LEGEND_EXPECT, m / m2 / nr, outside the legend) and near misses (LP2, a red hatch, a
+// solid KERB line, an ASPHALT outline in HIDDEN).
+const UI_LEGEND_RECT = [1000, 30, 1100, 100];
+const UI_LEGEND_EXPECT = { lp: 3, paving: 200, kerb: 370, asphalt: 2700 };
+function uiLegendDxf() {
+  const L = n => 'PRJ$0$XR$0$' + n;
+  return dxf([...sec('HEADER', [[9, '$INSUNITS'], [70, 6]]),
+    ...tables([layer(L('LIGHTING'), 2), layer(L('PAVING'), 8), layer(L('KERB'), 3), layer(L('ASPHALT'), 5), layer(L('LEGEND'), 7)]),
+    ...sec('BLOCKS', [...block('LP', [[0, 'CIRCLE'], [5, 'c1'], [8, '0'], [10, 0], [20, 0], [40, 2]]), ...block('LP2', [[0, 'CIRCLE'], [5, 'c2'], [8, '0'], [10, 0], [20, 0], [40, 2]])]),
+    ...sec('ENTITIES', [
+      // ---- the legend (inside UI_LEGEND_RECT) ----
+      ...insert('LG1', 'LP', L('LIGHTING'), 1010, 91), ...text('LT1', L('LEGEND'), 1020, 90, 'LIGHT POLE'),
+      ...hatch('LG2', L('PAVING'), 'AR-CONC', rect(1005, 74, 10, 5), GREY), ...text('LT2', L('LEGEND'), 1020, 75, 'INTERLOCK PAVING'),
+      ...line('LG3', L('KERB'), 1005, 61, 1015, 61, DASHED), ...text('LT3', L('LEGEND'), 1020, 60, 'KERB'),
+      ...lwp('LG4', rect(1005, 44, 10, 5), true, L('ASPHALT')), ...text('LT4', L('LEGEND'), 1020, 45, 'أسفلت طرق'),
+      // ---- the drawing ----
+      ...insert('P1', 'LP', L('LIGHTING'), 100, 300), ...insert('P2', 'LP', L('LIGHTING'), 200, 300), ...insert('P3', 'LP', L('LIGHTING'), 300, 300),
+      ...insert('Q1', 'LP2', L('LIGHTING'), 400, 300),
+      ...hatch('H1', L('PAVING'), 'AR-CONC', rect(400, 100, 10, 10), GREY), ...hatch('H2', L('PAVING'), 'AR-CONC', rect(420, 100, 20, 5), GREY),
+      ...hatch('H3', L('PAVING'), 'AR-CONC', rect(450, 100, 10, 5), RED),
+      ...line('K1', L('KERB'), 0, 0, 300, 0, DASHED), ...lwp('K2', [[0, 100], [30, 100], [30, 140]], false, L('KERB'), DASHED),
+      ...line('K3', L('KERB'), 0, 200, 40, 200),
+      ...lwp('A1', rect(600, 0, 50, 50), true, L('ASPHALT')), ...lwp('A2', rect(700, 0, 10, 20), true, L('ASPHALT')), ...lwp('A3', rect(750, 0, 10, 10), true, L('ASPHALT'), [[6, 'HIDDEN']]),
+    ])]);
+}
+
+module.exports = { legendDxf, catalogueDxf, uiLegendDxf, LEGEND_RECT, TITLE_RECT, LEGEND_EXPECT, UI_LEGEND_RECT, UI_LEGEND_EXPECT, dxf, sec, layer, tables, line, lwp, rect, insert, block, text, hatch };

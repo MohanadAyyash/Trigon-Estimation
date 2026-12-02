@@ -429,13 +429,21 @@
     body.append(card(t('boq_rows'), h('p', { class: 'muted small' }, t('heading_hint')),
       rows.length ? table([t('no'), t('description'), t('unit'), t('qty'), t('measured'), t('source'), ''], tb, { class: 'grid boq' }) : h('p', { class: 'muted' }, t('no_rows'))));
 
-    if (editable) {
-      const no = inp('to-no', ''), desc = inp('to-desc', ''), unit = inp('to-unit', ''), head = h('input', { type: 'checkbox', id: 'to-heading' });
-      body.append(card(t('add_takeoff_row'), h('div', { class: 'form-grid' }, field(t('no'), no), field(t('description'), desc), field(t('unit'), unit), field(t('is_heading'), head, 'check')),
-        h('button', { onclick: async () => {
-          try { await api('POST', `tenders/${id}/rows`, { no: no.value, description: desc.value, unit: unit.value, is_heading: head.checked }); rerender(); } catch (e) { fail(e); }
-        } }, t('add'))));
-    }
+    if (editable) body.append(card(t('add_takeoff_row'), takeoffRowForm(id, 'to-', null, () => rerender())));
+  }
+  // the take-off row form (the Quantities tab; a legend line's "new take-off row"): POST tenders/:id/rows, then
+  // onAdded({ id }). idp: the fields' id prefix; preset: { description, unit } (no heading box: a legend line needs a row);
+  // extra: more controls after Add (Cancel)
+  function takeoffRowForm(tid, idp, preset, onAdded, ...extra) {
+    const no = inp(idp + 'no', ''), desc = inp(idp + 'desc', preset ? preset.description : '', { dir: 'auto' }), unit = inp(idp + 'unit', preset ? preset.unit : '');
+    const head = preset ? null : h('input', { type: 'checkbox', id: idp + 'heading' });
+    const add = h('button', { id: idp + 'add', onclick: async () => {
+      add.disabled = true;
+      try { await onAdded(await api('POST', `tenders/${tid}/rows`, { no: no.value, description: desc.value, unit: unit.value, is_heading: head ? head.checked : false })); }
+      catch (e) { fail(e); } finally { add.disabled = false; }
+    } }, t('add'));
+    return [h('div', { class: 'form-grid' }, field(t('no'), no), field(t('description'), desc), field(t('unit'), unit), head ? field(t('is_heading'), head, 'check') : null),
+      h('div', { class: 'row' }, add, ...extra)];
   }
 
   function takeoffLines(id, r, editable) {
@@ -1039,10 +1047,16 @@
       const modeBtns = {};
       let mp = null, cur = null;   // the measuring tools; the cursor in drawing units
       const barBox = h('div'), infoBox = h('div');
-      const modeBtn = (m, label) => modeBtns[m] = h('button', { id: 'tv-mode-' + m, class: 'small secondary' + (m === 'select' ? ' active' : ''), 'aria-pressed': m === 'select' ? 'true' : 'false', onclick: () => {
-        if (mp) mp.tools.cancel();   // a selection mode leaves the measuring tool
+      // a selection mode leaves the measuring tool; 'box' / 'pick': the legend panel waits for a box or a click (capture)
+      let capture = null, lg = null;
+      const setViewMode = m => {
+        if (mp) mp.tools.cancel();
         eng.setMode(m);
         for (const [k, b] of Object.entries(modeBtns)) { b.classList.toggle('active', k === m); b.setAttribute('aria-pressed', k === m ? 'true' : 'false'); }
+      };
+      const endCapture = () => { const cb = capture; capture = null; if (cb) cb.cancel(); };
+      const modeBtn = (m, label) => modeBtns[m] = h('button', { id: 'tv-mode-' + m, class: 'small secondary' + (m === 'select' ? ' active' : ''), 'aria-pressed': m === 'select' ? 'true' : 'false', onclick: () => {
+        endCapture(); setViewMode(m);
       } }, label);
       const snapCb = h('input', { type: 'checkbox', id: 'tv-snap', onchange: () => eng.setSnap(snapCb.checked) });
       const linkBtn = canLink ? h('button', { id: 'tv-link', class: 'small', onclick: () => {
@@ -1063,12 +1077,24 @@
           } }, rows, () => { selListeners.clear(); host.replaceChildren(); nestedOn = false; showSel(); });
         host.replaceChildren(form);
       } }, t('tv_link')) : null;
+      // quantities by legend: the units confirmed, a current drawing (not a previous version, not a new one waiting)
+      const lgHost = h('div', { id: 'lg-host' });
+      const lgBtn = f && !(cmp && cmp.show) && d.replaced_by === null ? h('button', { id: 'tv-legend', class: 'small secondary', onclick: () => {
+        if (lg) { lg.destroy(); lg = null; lgHost.replaceChildren(); lgBtn.classList.remove('active'); return; }
+        lgBtn.classList.add('active');
+        lg = legendPanel({ d, R, eng, rows, canSave: editable, refreshList, alive: () => tok === routeTok,
+          // the panel waits for a box (mode 'box') or a click on an element (mode 'pick'): cb.done(result) / cb.cancel()
+          capture: (m, cb) => { endCapture(); setViewMode(m); for (const b of Object.values(modeBtns)) { b.classList.remove('active'); b.setAttribute('aria-pressed', 'false'); } capture = cb; },
+          endCapture: () => { if (capture) { capture = null; setViewMode('select'); } },
+          close: () => lgBtn.click() });
+        lgHost.replaceChildren(lg.el);
+      } }, t('lg_open')) : null;
       sec.replaceChildren(title(),
         h('div', { class: 'row wrap tv-toolbar' }, modeBtn('select', t('tv_select')), modeBtn('window', t('tv_window')), modeBtn('crossing', t('tv_crossing')),
           h('button', { id: 'tv-clear', class: 'small secondary', onclick: () => { eng.clear(); highlightTxt.textContent = ''; } }, t('tv_clear')),
           h('button', { id: 'tv-fit', class: 'small secondary', onclick: () => eng.fit() }, t('tv_fit')),
           // no export of a new version waiting: its quantities are not accepted yet
-          h('label', { class: 'tv-check' }, snapCb, ' ' + t('tv_snap')), linkBtn, cmp && cmp.show ? null : exportControls(() => mp),
+          h('label', { class: 'tv-check' }, snapCb, ' ' + t('tv_snap')), linkBtn, lgBtn, cmp && cmp.show ? null : exportControls(() => mp),
           underCb ? h('label', { class: 'tv-check' }, underCb, ' ' + t('tv_under')) : null,
           h('button', { id: 'tv-close', class: 'small secondary', onclick: () => { closeViewer(); } }, t('tv_close'))),
         h('div', null, cmp && cmp.show ? h('p', { id: 'tv-compare-note', class: 'small muted' }, t('tv_compare_dxf')) : null,
@@ -1083,7 +1109,7 @@
             h('button', { id: 'tv-none', class: 'small secondary', onclick: () => setAll(false) }, t('tv_none'))), layersBox),
           h('div', { class: 'tv-canvas-wrap' }, canvas)),
         h('div', { id: 'tv-status', class: 'tv-status small' }, cursor, selected, selBlocks, notes, highlightTxt, hover),
-        preview, saved, host, infoBox);
+        preview, saved, host, lgHost, infoBox);
 
       const units = d.units || '';
       const showCursor = w => { cursor.textContent = iso('X ' + w[0].toFixed(3) + '  Y ' + w[1].toFixed(3) + (units ? ' ' + units : '')); };
@@ -1114,7 +1140,10 @@
         // a measuring tool: the snap point when Snap is on (TV.snap: the exact true vertex, R7), else the cursor
         onClick: (w, e, snap) => { if (mp) mp.tools.pick(snap ? [snap.x, snap.y] : w, e); },
         onDrag: (a, b) => { if (mp) mp.tools.drag(a, b); },
-        onDraw: ctx => { if (mp) mp.draw(ctx); } });
+        // the legend panel's box or sample click, then back to Select
+        onBox: r => { const cb = capture; capture = null; setViewMode('select'); if (cb) cb.done(r); },
+        onPick: i => { const cb = capture; capture = null; setViewMode('select'); if (cb) cb.done(i); },
+        onDraw: ctx => { if (mp) mp.draw(ctx); if (lg) lg.draw(ctx); } });
       // the drawn measurements of both versions (while a new version waits they are still on the previous one)
       const savedBoth = () => [...savedOf(d.id), ...(cmp && cmp.under ? savedOf(cmp.under.id) : [])];
       mp = measurePanel({ d, kind: 'dxf', unit: lt.units || '', editable, rows, savedOf: savedBoth, refreshList, alive: () => tok === routeTok,
@@ -1127,7 +1156,7 @@
           return { m, idx, at: idx.length ? TV.firstPoint(R, idx[0]) : null };
         })),
         eng: { canvas, toScreen: p => eng.toScreen(p[0], p[1]), toPage: (x, y) => eng.toPage(x, y), requestDraw: () => eng.requestDraw(), exportFrame: (whole, extra) => eng.exportFrame(whole, extra),
-          setToolMode: on => { eng.setTool(on); if (on && !snapCb.checked) { snapCb.checked = true; eng.setSnap(true); } } } });
+          setToolMode: on => { if (on) endCapture(); eng.setTool(on); if (on && !snapCb.checked) { snapCb.checked = true; eng.setSnap(true); } } } });
       barBox.replaceWith(mp.bar || '');
       infoBox.replaceWith(mp.info);
       window.__tvTools = mp.tools;   // test hook
@@ -1152,10 +1181,386 @@
           sec.scrollIntoView({ block: 'nearest' });
         },
         redraw: () => eng.requestDraw(),
-        close: () => { mp.destroy(); eng.destroy(); window.__tvViewer = null; window.__tvTools = null; if (tok === routeTok && sec.isConnected) idle(); },
+        close: () => { if (lg) lg.destroy(); mp.destroy(); eng.destroy(); window.__tvViewer = null; window.__tvTools = null; if (tok === routeTok && sec.isConnected) idle(); },
       };
     }
     return sec;
+  }
+
+  // ---- quantities by legend (batch 5): the drawing's legend box, a sample element or the drawing's catalogue -----------
+  // The server finds the lines, matches and totals them (POST legend/preview: read only, every role); this panel shows them,
+  // highlights each included line's matches on the drawing in its own colour and number (legend/handles), and saves the
+  // chosen lines at once (legend/apply) with the preview shown as expect (R18): handles_sha and expect_qty of each line. A
+  // stale 409 redraws the table with the fresh lines and a note; a 409 confirm_checks shows the confirm boxes on the lines
+  // that need them. A 429 (the server's legend searches are full) is retried quietly with backoff, with a "busy" hint from
+  // the 3rd try. Name suggestions (lib/takeoff/match.js) are suggestions only: a line is linked only to the row picked.
+  // Nothing is computed here. c: { d, R, eng, rows (the tender's rows, refreshed in place), canSave, refreshList, alive(),
+  // capture(mode, { done, cancel }), endCapture(), close() }
+  const LG_DEBOUNCE = 300, LG_TRIES = 8, LG_BUSY_AFTER = 3;
+  const lgSleep = ms => new Promise(f => setTimeout(f, ms));
+  const lgKind = k => ({ block: t('lg_k_block'), hatch: t('lg_k_hatch'), line: t('lg_k_line'), closed: t('lg_k_closed') })[k] || k;
+  // a signature colour ('aci:N' / 'rgb:RRGGBB') as CSS; null when unknown
+  const lgColour = v => { const m = /^aci:(\d+)$/.exec(v || ''), r = /^rgb:([0-9A-Fa-f]{6})$/.exec(v || ''); return r ? '#' + r[1] : m && window.TV_ACI[Number(m[1])] ? window.TV_ACI[Number(m[1])] : null; };
+  const lgShort = s => { const n = String(s || ''), i = n.lastIndexOf('$0$'); return i < 0 || i + 3 === n.length ? n : n.slice(i + 3); };
+  const LG_FIELDS = { block: ['block', 'layer'], hatch: ['pattern', 'gradient', 'color', 'layer'], line: ['layer', 'linetype', 'color'], closed: ['layer', 'linetype', 'color'] };
+  function legendPanel(c) {
+    const { d, R, eng, rows } = c;
+    const st = { src: null, rect: null, handle: null, exclude: [], overrides: {}, filter: '', minQty: undefined, shown: null, ui: new Map(), gen: 0, marksGen: 0, waiting: null, dead: false };
+    const handlesCache = new Map();   // request + row + handles_sha -> entity indices (display file)
+    let marks = [], debounce = 0;
+    const status = h('p', { id: 'lg-status', class: 'muted small' }), busyEl = h('p', { id: 'lg-busy', class: 'warn small', hidden: true }, t('lg_busy'));
+    const note = h('div', { id: 'lg-note' }), msg = h('div', { id: 'lg-msg' }), info = h('p', { id: 'lg-cat-info', class: 'muted small' });
+    const say = (text, cls) => { status.className = cls || 'muted small'; status.textContent = text || ''; };
+    const busy = on => { busyEl.hidden = !on; };
+    const srcBtn = (id, label, fn) => h('button', { id, class: 'small secondary', onclick: fn }, label);
+    const exclList = h('span', { id: 'lg-excl' }), sampleHint = h('div', { id: 'lg-sample-hint' });
+    const search = inp('lg-search', '', { type: 'search', placeholder: t('lg_search_ph'), maxlength: 100, dir: 'auto' });
+    const minQ = inp('lg-minqty', '', { class: 'w-num', inputmode: 'decimal' });
+    const catCtl = h('div', { id: 'lg-cat-ctl', class: 'form-grid', style: 'display:none' }, field(t('lg_search'), search), field(t('lg_min_qty'), minQ));   // .form-grid sets display, so not [hidden]
+    const tbody = h('tbody'), helpBox = h('div');
+    const tableEl = h('table', { class: 'grid lg-rows', id: 'lg-rows' }, h('thead', null, h('tr', null, ['#', t('lg_col_inc'), t('lg_col_label'), t('lg_col_sample'), t('lg_col_metric'),
+      t('lg_col_count'), t('lg_col_qty'), t('lg_col_flags'), c.canSave ? t('lg_col_row') : null].filter(x => x !== null).map(x => h('th', null, x)))), tbody);
+    const saveBtn = c.canSave ? h('button', { id: 'lg-save', onclick: () => save() }, t('lg_save')) : null;
+    const el = h('section', { id: 'lg-panel', class: 'lk-form lg-panel' }, h('h3', null, t('lg_title')), h('p', { class: 'muted small' }, t('lg_help')),
+      c.canSave ? null : h('p', { id: 'lg-read-only', class: 'muted small' }, t('lg_read_only')),
+      h('div', { class: 'row wrap tv-toolbar' },
+        srcBtn('lg-src-box', t('lg_src_box'), () => wait('box', t('lg_drag_box'), r => { reset('box'); st.rect = r; run(); })),
+        srcBtn('lg-src-pick', t('lg_src_pick'), () => wait('pick', t('lg_click_sample'), i => {
+          if (i < 0) return say(t('lg_no_hit'), 'warn small');
+          reset('sample'); st.handle = R.handles[i]; run();
+        })),
+        srcBtn('lg-src-cat', t('lg_src_cat'), () => { endWait(); reset('catalogue'); run(); }),
+        srcBtn('lg-excl-add', t('lg_exclude_add'), () => addExclude()), exclList,
+        h('button', { id: 'lg-close', class: 'small secondary', onclick: () => c.close() }, t('lg_close'))),
+      h('p', { class: 'muted small' }, t('lg_exclude_note')), sampleHint, catCtl, status, busyEl, info, note,
+      h('div', { class: 'scroll' }, tableEl), helpBox, msg, saveBtn ? h('div', { class: 'row' }, saveBtn) : null);
+    tableEl.hidden = true;
+    if (saveBtn) saveBtn.hidden = true;
+
+    // ---- waiting for the drawing (a box or a click) ----
+    function wait(mode, text, done) {
+      say(text, 'small');
+      st.waiting = mode;
+      c.capture(mode, { done: x => { st.waiting = null; if (!st.dead) done(x); }, cancel: () => { st.waiting = null; if (!st.dead) say(''); } });
+    }
+    function endWait() { if (st.waiting) { st.waiting = null; c.endCapture(); } }
+    function addExclude() {
+      wait('box', t('lg_drag_exclude'), r => { st.exclude.push(r); showExcl(); if (st.src) run(); else say(''); });
+    }
+    function showExcl() {
+      exclList.replaceChildren(...st.exclude.map((r, k) => h('span', { class: 'tag lg-excl-tag' }, t('lg_exclude_n', { n: k + 1 }), ' ',
+        h('button', { class: 'link lg-excl-del', title: t('lg_exclude_del', { n: k + 1 }), 'aria-label': t('lg_exclude_del', { n: k + 1 }), onclick: () => {
+          st.exclude.splice(k, 1); showExcl(); if (st.src) run(); eng.requestDraw();
+        } }, '×'))));
+      // a sample pick counts the legend's own sample unless it is left out: ask for an exclude area (Task 2 minor 11)
+      sampleHint.replaceChildren(...(st.src === 'sample' && !st.exclude.length ? [h('p', { class: 'warn small' }, t('lg_sample_hint'), ' ',
+        h('button', { id: 'lg-sample-excl', class: 'small secondary', onclick: () => addExclude() }, t('lg_sample_exclude')))] : []));
+      eng.requestDraw();
+    }
+    // a new source: its own lines, overrides and choices (the exclude areas stay: they belong to the drawing)
+    function reset(src) {
+      st.src = src; st.rect = null; st.handle = null; st.overrides = {}; st.ui.clear(); st.shown = null;
+      catCtl.style.display = src === 'catalogue' ? '' : 'none';
+      note.replaceChildren(); msg.replaceChildren(); info.textContent = '';
+      showExcl();
+    }
+
+    // ---- the server: preview / handles / apply; 429 retried quietly with backoff ----
+    const sup = () => Object.assign(new Error('superseded'), { superseded: true });
+    async function call(op, body, g, marksG) {
+      const live = () => !st.dead && c.alive() && (g === undefined || g === st.gen) && (marksG === undefined || marksG === st.marksGen);
+      for (let k = 1; ; k++) {
+        try { const j = await api('POST', `drawings/${d.id}/legend/${op}`, body); busy(false); return j; }
+        catch (e) {
+          if (!live()) throw sup();
+          if (e.status !== 429 || k >= LG_TRIES) { busy(false); throw e; }
+          if (k >= LG_BUSY_AFTER) busy(true);
+          await lgSleep(Math.min(300 * 2 ** (k - 1), 4000));
+          if (!live()) throw sup();
+        }
+      }
+    }
+    // the request as it is now: the source, exclude areas, overrides (per line), the catalogue's search
+    function request() {
+      const q = { source: st.src, exclude: st.exclude.map(r => r.slice()) };
+      if (st.src === 'box') q.rect = st.rect.slice();
+      if (st.src === 'sample') q.handle = st.handle;
+      if (Object.keys(st.overrides).length) q.overrides = JSON.parse(JSON.stringify(st.overrides));
+      if (st.src === 'catalogue') { if (st.filter.trim()) q.filter = st.filter; if (st.minQty !== undefined) q.minQty = st.minQty; }
+      return q;
+    }
+    async function run() {
+      if (!st.src) return;
+      const g = ++st.gen;
+      el.setAttribute('data-marks', 'pending');
+      say(t('lg_loading'));
+      let q = request(), body;
+      for (;;) {
+        try { body = await call('preview', q, g); break; }
+        catch (e) {
+          if (e.superseded || g !== st.gen) return;
+          // a catalogue line the search now leaves out: its override goes with it
+          const m = e.status === 400 && /^override for an unknown row: (.+)$/.exec(e.message || '');
+          if (m && st.overrides[m[1]]) { delete st.overrides[m[1]]; q = request(); continue; }
+          say(t('error') + ': ' + srvMsg(e.message), 'err');
+          return;
+        }
+      }
+      if (g !== st.gen || st.dead) return;
+      say('');
+      show(q, body);
+    }
+
+    // ---- the table ----
+    const visible = () => st.shown ? st.shown.body.rows.filter(r => !(st.src === 'catalogue' && r.sample && r.qty === 0)) : [];
+    const colourOf = k => TVTools.PALETTE[k % TVTools.PALETTE.length];
+    const uiOf = r => {
+      let u = st.ui.get(r.id);
+      if (!u) {
+        // included at first: a line with something measured (a catalogue lists every group: the user picks)
+        u = { inc: !!(r.sample && r.used > 0 && !(r.flags && r.flags.too_many)) && st.src !== 'catalogue', label: null, row_id: '', confirms: {}, need: null, newRow: false };
+        st.ui.set(r.id, u);
+      }
+      return u;
+    };
+    // a change of a line (its row, metric, signature, inclusion) drops its confirmations: they were for the earlier choice
+    const changed = u => { u.need = null; u.confirms = {}; };
+    function show(q, body, stale) {
+      st.shown = { q, body };
+      const ids = new Set(body.rows.map(r => r.id));
+      for (const k of [...st.ui.keys()]) if (!ids.has(k)) st.ui.delete(k);
+      if (stale) for (const u of st.ui.values()) changed(u);
+      note.replaceChildren(...(stale ? [h('p', { class: 'warn', id: 'lg-stale' }, t('lg_stale'))] : []));
+      info.textContent = body.source === 'catalogue' ? t('lg_cat_info', { shown: visible().length, groups: body.groups || 0, hidden: body.hidden || 0,
+        filtered: body.filtered || 0, truncated: body.truncated || 0 }) : '';
+      render();
+    }
+    function render() {
+      const list = visible(), numOf = new Map(list.map((r, k) => [r.id, k + 1]));
+      tableEl.hidden = false;
+      if (saveBtn) saveBtn.hidden = !list.some(r => r.sample);
+      tbody.replaceChildren(...(list.length ? list.map((r, k) => lineRow(r, k, numOf)) : [h('tr', null, h('td', { colspan: 9, class: 'muted' }, t('lg_no_rows')))]));
+      const seen = new Set();
+      for (const r of list) for (const f of flagsOf(r, numOf)) seen.add(f.key);
+      helpBox.replaceChildren(...(seen.size ? [h('details', { id: 'lg-flags-help', class: 'small' }, h('summary', null, t('lg_flags_help')),
+        h('ul', null, FLAG_HELP.filter(([k]) => seen.has(k)).map(([k, x]) => h('li', { 'data-flag': k }, h('strong', null, x[0]), ': ', x[1]))))] : []));
+      refreshMarks();
+    }
+    // the checks of a line: [{ key, text, why }] (the server's flags in the user's words)
+    function flagsOf(r, numOf) {
+      const out = [], f = r.flags || {};
+      if (r.status === 'no_sample') out.push({ key: 'no_sample', text: t('lg_f_no_sample'), why: t('lg_fx_no_sample') });
+      if (r.status === 'unnamed') out.push({ key: 'unnamed', text: t('lg_f_unnamed'), why: t('lg_fx_unnamed') });
+      if (!r.sample) return out;
+      if (f.incomplete) out.push({ key: 'incomplete', text: t('lg_f_incomplete'), why: t('lg_fx_incomplete', { a: f.area_null || 0, b: f.approx || 0, c: f.dropped || 0 }) });
+      if (f.unplaced > 0) out.push({ key: 'unplaced', text: t('lg_f_unplaced', { n: f.unplaced }), why: t('lg_fx_unplaced') });
+      if (f.duplicates > 0) out.push({ key: 'duplicate', text: t('lg_f_duplicate', { n: f.duplicates }), why: t('lg_fx_duplicate') });
+      if (f.cross_duplicates > 0) out.push({ key: 'cross', text: t('lg_f_cross', { rows: (f.cross_rows || []).map(id => numOf.get(id) || id).join(', ') }), why: t('lg_fx_cross', { n: f.cross_duplicates }) });
+      if (f.mixed) out.push({ key: 'mixed', text: t('lg_f_mixed'), why: t('lg_fx_mixed') });
+      if (r.nested_auto) out.push({ key: 'nested_auto', text: t('lg_f_nested_auto'), why: t('lg_fx_nested_auto') });
+      if (f.anonymous_block) out.push({ key: 'anonymous_block', text: t('lg_f_anonymous'), why: t('lg_fx_anonymous') });
+      if (f.too_many) out.push({ key: 'too_many', text: t('lg_f_too_many'), why: t('lg_fx_too_many') });
+      if (f.empty) out.push({ key: 'empty', text: t('lg_f_empty'), why: t('lg_fx_empty') });
+      return out;
+    }
+    const FLAG_HELP = [['no_sample', [t('lg_f_no_sample'), t('lg_fx_no_sample')]], ['unnamed', [t('lg_f_unnamed'), t('lg_fx_unnamed')]],
+      ['incomplete', [t('lg_f_incomplete'), t('lg_fx_incomplete', { a: '…', b: '…', c: '…' })]], ['unplaced', [t('lg_f_unplaced', { n: 'n' }), t('lg_fx_unplaced')]],
+      ['duplicate', [t('lg_f_duplicate', { n: 'n' }), t('lg_fx_duplicate')]], ['cross', [t('lg_f_cross', { rows: '…' }), t('lg_fx_cross', { n: 'n' })]],
+      ['mixed', [t('lg_f_mixed'), t('lg_fx_mixed')]], ['nested_auto', [t('lg_f_nested_auto'), t('lg_fx_nested_auto')]],
+      ['anonymous_block', [t('lg_f_anonymous'), t('lg_fx_anonymous')]], ['too_many', [t('lg_f_too_many'), t('lg_fx_too_many')]], ['empty', [t('lg_f_empty'), t('lg_fx_empty')]]];
+    // the sample: what it is (block name; hatch pattern and colour; layer, linetype and colour) and the signature toggles
+    function sampleCell(r) {
+      if (!r.sample) return h('td', { class: 'lg-sample muted' }, '—');
+      const s = r.sample.signature, sig = r.signature || s, type = r.sample.kind;
+      const swatch = v => { const css = lgColour(v); return css ? h('span', { class: 'tv-swatch lg-swatch', style: 'background:' + css, title: v }) : null; };
+      const parts = type === 'block' ? [h('span', { dir: 'auto', class: 'lg-what' }, lgShort(s.block))]
+        : type === 'hatch' ? [h('span', { dir: 'auto', class: 'lg-what' }, s.pattern || 'SOLID'), s.gradient ? ' (' + t('lg_gradient') + ')' : '', ' ', swatch(s.color), ' · ', h('span', { dir: 'auto', title: s.layer }, lgShort(s.layer))]
+          : [h('span', { dir: 'auto', class: 'lg-what', title: s.layer }, lgShort(s.layer)), ' · ' + (s.linetype || ''), ' ', swatch(s.color)];
+      const toggles = [];
+      // a block's signature has no layer: the sample insert's own layer (the display file's)
+      const layerOf = () => { if (type !== 'block') return s.layer; const i = eng.indicesOf([r.sample.handle])[0]; return i === undefined ? null : R.layers[R.layer[i]].name; };
+      const toggle = (field, cls, label, value) => {
+        if (value === null || value === undefined || !LG_FIELDS[type].includes(field)) return;
+        const on = Object.hasOwn(sig, field);
+        // line / closed: a signature keeps at least one field (the linetype is always there)
+        toggles.push(h('label', { class: 'tv-check small' }, h('input', { type: 'checkbox', class: cls, checked: on, onchange: ev => {
+          const next = {};
+          for (const f of LG_FIELDS[type]) if (Object.hasOwn(sig, f) && f !== field) next[f] = sig[f];
+          if (ev.target.checked) next[field] = value;
+          const o = st.overrides[r.id] || (st.overrides[r.id] = {});
+          o.signature = next; changed(uiOf(r)); run();
+        } }), ' ' + label));
+      };
+      toggle('color', 'lg-sig-color', t('lg_match_color'), s.color);
+      toggle('layer', 'lg-sig-layer', t('lg_match_layer'), layerOf());
+      return h('td', { class: 'lg-sample' }, h('div', null, h('span', { class: 'muted' }, lgKind(type) + ': '), parts), toggles.length ? h('div', { class: 'lg-sig' }, toggles) : null);
+    }
+    // the row picker: the suggestions first with their score (an incompatible unit marked), then every row, then a new one
+    function rowPicker(r, u, label) {
+      const want = TakeoffMatch.METRIC_UNIT[r.metric], unitNote = x => {
+        const n = TrigonUnits.normUom(x.unit);
+        return n && n !== want ? ' · ⚠ ' + t('lg_unit_mismatch') : '';
+      };
+      const opt = (x, extra) => h('option', { value: String(x.id) }, rowText(x) + ' (' + (x.unit || '—') + ')' + extra);
+      const sugg = label ? TakeoffMatch.suggestRows(label, rows, r.metric) : [];
+      const s = h('select', { class: 'lg-rowsel', 'aria-label': t('lg_col_row'), onchange: () => {
+        if (s.value === 'new') { u.newRow = true; u.row_id = ''; } else { u.row_id = s.value; u.newRow = false; if (s.value) u.inc = true; }
+        changed(u); render();
+      } }, h('option', { value: '' }, t('lk_choose_row')),
+        sugg.length ? h('optgroup', { label: t('lg_suggested'), class: 'lg-sugg' }, sugg.map(x => h('option', { value: String(x.row.id), class: 'lg-sugg-opt', 'data-score': String(x.score), 'data-compat': x.compat },
+          '★ ' + rowText(x.row) + ' (' + (x.row.unit || '—') + ') · ' + t('lg_score', { pct: Math.round(x.score * 100) }) + (x.compat === 'incompatible' ? ' · ⚠ ' + t('lg_unit_mismatch') : '')))) : null,
+        h('optgroup', { label: t('lg_all_rows') }, rows.filter(x => !x.is_heading).map(x => opt(x, unitNote(x)))),
+        h('option', { value: 'new' }, t('lg_new_row')));
+      s.value = u.newRow ? 'new' : u.row_id;
+      const out = [s];
+      if (u.newRow) out.push(h('div', { class: 'lk-form lg-new-row' }, h('strong', null, t('lg_new_row_title')),
+        takeoffRowForm(d.tender_id, 'lg-nr-', { description: label || '', unit: want }, async x => {
+          rows.splice(0, rows.length, ...await api('GET', `tenders/${d.tender_id}/rows`));
+          u.newRow = false; u.row_id = String(x.id); u.inc = true; changed(u); render();
+        }, h('button', { class: 'secondary', onclick: () => { u.newRow = false; render(); } }, t('cancel')))));
+      // the gates the server asked to confirm for this line (409 confirm_checks)
+      if (u.need) {
+        const n = u.need, k0 = n.counts || {};
+        const text = g => ({ incomplete: t('lk_confirm_incomplete', { a: k0.area_null || 0, b: k0.approx || 0, c: k0.dropped || 0 }), duplicate: t('tv_confirm_duplicate', { n: k0.duplicates || 0 }),
+          overlap: t('tv_confirm_overlap', { n: k0.overlapping || 0 }), uom: t('lk_confirm_uom', { row: n.row_unit || '', qty: n.qty_unit || '' }),
+          mixed_blocks: t('tv_confirm_mixed', { n: n.blocks && typeof n.blocks === 'object' ? Object.keys(n.blocks).length : 0 }) })[g] || g;
+        out.push(h('div', { class: 'lg-confirm' }, n.gates.map(g => h('label', { class: 'field check' }, h('span', null, text(g)),
+          h('input', { type: 'checkbox', class: 'lg-cf', 'data-gate': g, checked: !!u.confirms[g], onchange: ev => { u.confirms[g] = ev.target.checked; } })))));
+      }
+      return out;
+    }
+    function lineRow(r, k, numOf) {
+      const u = uiOf(r), colour = colourOf(k), canInc = !!(r.sample && r.used > 0 && !(r.flags && r.flags.too_many));
+      if (!canInc) u.inc = false;
+      const label = u.label !== null ? u.label : r.label || '';
+      const tr = h('tr', { 'data-row': r.id, class: u.inc ? 'lg-on' : null, onclick: ev => {
+        if (ev.target.closest('input, select, button, label, a, details, .lg-new-row')) return;
+        zoom(r);
+      } });
+      const inc = h('input', { type: 'checkbox', class: 'lg-inc', checked: u.inc, disabled: !canInc, 'aria-label': t('lg_col_inc'), onchange: () => { u.inc = inc.checked; changed(u); render(); } });
+      const lab = c.canSave && r.sample ? inp('', label, { class: 'lg-label', maxlength: 200, dir: 'auto', placeholder: r.name || '', 'aria-label': t('lg_col_label'),
+        oninput: () => { u.label = lab.value; }, onchange: () => render() }) : h('span', { dir: 'auto', class: 'lg-label-text' }, label || r.name || '');
+      const metric = r.sample && r.metrics && r.metrics.length > 1 ? sel('', r.metric, r.metrics.map(m => [m, metricLabel(m)]), { class: 'lg-metric', onchange: ev => {
+        (st.overrides[r.id] || (st.overrides[r.id] = {})).metric = ev.target.value; changed(u); run();
+      } }) : h('span', { class: 'lg-metric-text' }, r.sample ? metricLabel(r.metric) : '—');
+      const qty = r.sample ? (r.metric === 'count' ? fmtQ(r.qty) : fmt2(r.qty)) + ' ' + (r.qty_unit || '') : '—';
+      tr.append(h('td', { class: 'lg-no' }, h('span', { class: 'lg-badge', style: 'background:' + colour }, String(k + 1))), h('td', null, inc), h('td', null, lab, r.text && u.label !== null && u.label !== r.text ? h('div', { class: 'small muted', dir: 'auto' }, r.text) : null),
+        sampleCell(r), h('td', null, metric), h('td', { class: 'num lg-count' }, r.sample ? String(r.handles_count) : '—'), h('td', { class: 'num lg-qty' }, qty),
+        h('td', { class: 'lg-flags' }, flagsOf(r, numOf).map(f => h('span', { class: 'tag warn-tag lg-flag', 'data-flag': f.key, title: f.why }, f.text))),
+        c.canSave ? h('td', { class: 'lg-row' }, r.sample ? rowPicker(r, u, label) : null) : null);
+      return tr;
+    }
+
+    // ---- the drawing: each included line's matches in its colour, its number on the first one ----
+    async function indicesOf(q, r, g) {
+      const key = JSON.stringify(q) + '\n' + r.id + '\n' + r.handles_sha;
+      if (handlesCache.has(key)) return handlesCache.get(key);
+      const j = await call('handles', { ...q, row: r.id }, undefined, g);
+      const idx = TV.measurementIndices(R, { tool: 'dxf_selection', metric: r.metric, nested: !!r.nested }, j.handles);
+      if (handlesCache.size > 400) handlesCache.clear();
+      handlesCache.set(key, idx);
+      return idx;
+    }
+    async function refreshMarks() {
+      const g = ++st.marksGen, sh = st.shown;
+      el.setAttribute('data-marks', 'pending');   // test hook: 'done' once this table's matches are drawn
+      const list = visible().map((r, k) => ({ r, k })).filter(({ r }) => r.sample && uiOf(r).inc);
+      const out = [];
+      for (const { r, k } of list) {
+        let idx;
+        try { idx = await indicesOf(sh.q, r, g); } catch (e) { if (e.superseded || g !== st.marksGen) return; say(t('error') + ': ' + srvMsg(e.message), 'err'); continue; }
+        if (g !== st.marksGen || st.dead) return;
+        out.push({ idx, colour: colourOf(k), no: k + 1, fill: r.metric === 'area' });
+      }
+      if (g !== st.marksGen || st.dead) return;
+      marks = out;
+      eng.setMarks(out);
+      el.setAttribute('data-marks', 'done');
+    }
+    async function zoom(r) {
+      if (!r.sample || !st.shown) return;
+      try { const idx = await indicesOf(st.shown.q, r); if (!st.dead) eng.zoomTo(idx); }
+      catch (e) { if (!e.superseded) say(t('error') + ': ' + srvMsg(e.message), 'err'); }
+    }
+    function draw(ctx) {
+      const box = (r, colour) => {
+        const a = eng.toScreen(r[0], r[1]), b = eng.toScreen(r[2], r[3]);
+        if (!a || !b) return;
+        ctx.save(); ctx.setLineDash([6, 4]); ctx.lineWidth = 1.5; ctx.strokeStyle = colour;
+        ctx.strokeRect(Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])); ctx.restore();
+      };
+      if (st.src === 'box' && st.rect) box(st.rect, '#ffa726');
+      for (const r of st.exclude) box(r, '#ef5350');
+      const placed = [];
+      for (const m of marks) {
+        if (!m.idx.length) continue;
+        const p = TV.firstPoint(R, m.idx[0]);
+        if (p) TVTools.drawBadge(ctx, eng.toScreen(p[0], p[1]), m.no, m.colour, placed);
+      }
+    }
+
+    // ---- the catalogue's search and minimum (debounced) ----
+    const later = () => { clearTimeout(debounce); debounce = setTimeout(() => { if (!st.dead && st.src === 'catalogue') run(); }, LG_DEBOUNCE); };
+    search.addEventListener('input', () => { st.filter = search.value; later(); });
+    minQ.addEventListener('input', () => {
+      const v = minQ.value.trim();
+      if (!v) st.minQty = undefined;
+      else if (/^(\d+\.?\d*|\.\d+)$/.test(v)) st.minQty = Number(v);
+      else { clearTimeout(debounce); return say(t('lg_bad_min'), 'err small'); }
+      later();
+    });
+
+    // ---- save: the lines included, each with its row, as previewed (expect) ----
+    async function save() {
+      const sh = st.shown;
+      if (!sh) return;
+      msg.replaceChildren();
+      const list = visible(), items = [];
+      for (const [k, r] of list.entries()) {
+        const u = uiOf(r);
+        if (!u.inc || !r.sample) continue;
+        if (!u.row_id) { msg.replaceChildren(h('p', { class: 'err' }, t('lg_pick_row', { n: k + 1 }))); return; }
+        const label = (u.label !== null ? u.label : r.label || '').trim();
+        items.push({ rowKey: r.id, row_id: Number(u.row_id), metric: r.metric, ...(r.sample.kind === 'block' ? { nested: !!r.nested } : {}), handles_sha: r.handles_sha,
+          expect_qty: r.qty, ...(label ? { label: label.slice(0, 200) } : {}), ...Object.fromEntries(Object.entries(u.confirms).filter(([, v]) => v).map(([g]) => ['confirm_' + g, true])) });
+      }
+      if (!items.length) { msg.replaceChildren(h('p', { class: 'err' }, t('lg_nothing_included'))); return; }
+      const g = st.gen;
+      saveBtn.disabled = true;
+      let res;
+      try { res = await call('apply', { ...sh.q, items }, g); }
+      catch (e) {
+        saveBtn.disabled = false;
+        if (e.superseded || g !== st.gen) { if (!st.dead) msg.replaceChildren(h('p', { class: 'warn' }, t('lk_changed_save_again'))); return; }
+        const j = e.body || {};
+        // stale: the fresh preview, the same request
+        if (e.status === 409 && Array.isArray(j.rows)) { st.gen++; show(sh.q, j, true); return; }
+        if (e.status === 409 && j.code === 'confirm_checks' && Array.isArray(j.items)) {
+          for (const it of j.items) { const u = st.ui.get(it.item); if (u) u.need = it; }
+          render();
+          msg.replaceChildren(h('p', { class: 'warn', id: 'lg-tick' }, t('lg_tick_to_save')));
+          return;
+        }
+        const n = j.item ? list.findIndex(r => r.id === j.item) + 1 : 0;
+        msg.replaceChildren(h('p', { class: 'err' }, t('error') + ': ' + (n ? t('lg_item_refused', { n }) + ': ' : '') + srvMsg(e.message)),
+          e.status === 400 && /^unit mismatch/.test(j.error || '') ? h('p', { class: 'warn' }, t('lk_hint_width', { row: j.row_unit || '—', qty: j.qty_unit || '—' })) : null);
+        return;
+      }
+      saveBtn.disabled = false;
+      flash(t('saved'), 'ok');
+      // saved: those lines are unticked and every choice goes (a second save would measure them again)
+      for (const it of items) { const u = st.ui.get(it.rowKey); if (u) u.inc = false; }
+      for (const u of st.ui.values()) { u.row_id = ''; u.newRow = false; changed(u); }
+      try { rows.splice(0, rows.length, ...await api('GET', `tenders/${d.tender_id}/rows`)); await c.refreshList(); } catch (e) { fail(e); }
+      if (st.dead) return;
+      render();
+      msg.replaceChildren(h('p', { class: 'small' }, h('span', { class: 'tag good', id: 'lg-saved' }, t('lg_saved', { n: res.measurements.length }))));
+    }
+
+    return {
+      el, draw,
+      destroy() { st.dead = true; clearTimeout(debounce); endWait(); eng.setMarks([]); marks = []; },
+    };
   }
 
   // ---- PDF pages: read in the browser by pdf.js (the server cannot read a PDF), registered once, then the tab again ----

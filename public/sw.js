@@ -3,7 +3,8 @@
 // /api/ (quantities, prices, drawings, renders) is never cached: it always goes to the server. No push notifications.
 const VERSION = '__VERSION__', CACHE = 'estimation-' + VERSION;
 const SHELL = ['/index.html', '/style.css', '/i18n.js', '/viewer/core.js', '/viewer/aci.js', '/viewer/canvas.js', '/viewer/raster.js',
-  '/lib/takeoff/manual.js', '/lib/takeoff/formula.js', '/lib/draft.js', '/viewer/tools.js', '/app.js',
+  '/lib/takeoff/manual.js', '/lib/takeoff/formula.js', '/lib/draft.js', '/lib/units.js', '/lib/takeoff/match.js',
+  '/viewer/tools.js', '/app.js',
   '/fonts/fonts.css', '/fonts/archivo-latin-400-normal.woff2', '/fonts/archivo-latin-600-normal.woff2', '/fonts/archivo-latin-700-normal.woff2',
   '/fonts/ibm-plex-sans-arabic-arabic-400-normal.woff2', '/fonts/ibm-plex-sans-arabic-arabic-500-normal.woff2',
   '/fonts/ibm-plex-sans-arabic-arabic-600-normal.woff2', '/fonts/ibm-plex-sans-arabic-arabic-700-normal.woff2',
