@@ -515,6 +515,13 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
     // the drawing's own catalogue: every group is disjoint (no cross-row duplicate)
     const lc = L.preview(flat, L.cleanRequest({ source: 'catalogue' }));
     assert.ok(lc.rows.length >= 8 && lc.rows.every(r => r.cross.count === 0));
+    // a catalogue row loosened onto another group's entities: the shared handles are flagged on both rows
+    const kd = lc.rows.find(r => r.label === 'KERB' && r.signature.linetype === 'DASHED' && r.signature.color === 'aci:7');
+    const kr = lc.rows.find(r => r.label === 'KERB' && r.signature.color === 'aci:1');
+    const lo = L.preview(flat, L.cleanRequest({ source: 'catalogue', overrides: { [kd.id]: { signature: { layer: 'KERB', linetype: 'DASHED' } } } }));
+    const lkd = lo.rows.find(r => r.id === kd.id), lkr = lo.rows.find(r => r.id === kr.id);
+    assert.deepStrictEqual([lkd.qty, lkd.cross, lkr.cross], [kd.qty + kr.qty, { count: 2, rows: [kr.id] }, { count: 2, rows: [kd.id] }]);
+    assert.ok(lo.rows.filter(r => r !== lkd && r !== lkr).every(r => r.cross.count === 0));
     assert.strictEqual(lc.rows.find(r => r.label === 'LP').qty, E.lp + 1 + E.title.lp, 'the catalogue has no legend box');
   }
 }
