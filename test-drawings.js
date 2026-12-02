@@ -3386,6 +3386,200 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         assert.deepStrictEqual([ur.text, ur.qty, ur.handles_count, ur.flags.incomplete, ur.flags.dropped, ur.flags.unplaced], ['KERB', 5, 2, true, 1, 1]);
       }
     }
+    // ---- batch 5 Task 4: legend items saved as selection measurements (POST …/legend/apply, R18 expect) ----------------
+    {
+      const FX = require('./test/fixtures/make-legend.js');
+      const ok = async (p, msg) => { const r = await p; assert.strictEqual(r.s, 200, `${msg}: ${r.s} ${JSON.stringify(r.j)}`); return r.j; };
+      const audits = action => db.prepare('SELECT detail FROM audit_log WHERE action=? ORDER BY id').all(action).map(a => JSON.parse(a.detail));
+      const TA = (await ok(call('POST', 'tenders', { title: 'Test Legend Apply', kind: 'rta' }, qs), 'tender')).id;
+      const up = await upload(TA, 'Legend apply plan', Buffer.from(FX.legendDxf(5)), qs);
+      assert.strictEqual(up.s, 202); const DA = up.j.id;
+      assert.strictEqual((await waitDone(DA, qs)).status, 'ready');
+      await ok(call('PUT', `drawings/${DA}/units`, { units: 'cm' }, qs), 'units');
+      const newRow = async (description, unit) => (await ok(call('POST', `tenders/${TA}/rows`, { description, unit }, qs), 'row ' + description)).id;
+      const rNr = await newRow('Fake light poles', 'nr'), rM2 = await newRow('Fake concrete paving', 'm2'), rM = await newRow('Fake kerb', 'm'), rOdd = await newRow('Fake kerb (odd unit)', 'lin.ft');
+      const rImp = await newRow('Fake asphalt (client BOQ)', 'm2'), rImp2 = await newRow('Fake paving (client BOQ)', 'm2');
+      db.prepare("UPDATE tender_rows SET source='import', qty=95 WHERE id IN (?, ?)").run(rImp, rImp2);   // imported rows: the client qty
+      const BOX = { source: 'box', rect: FX.LEGEND_RECT, exclude: [FX.TITLE_RECT] };
+      const LOOSE = { ...BOX, overrides: { b4: { signature: { layer: 'KERB', linetype: 'DASHED' } } } };   // b4 takes b5's red kerb K4 too
+      const preview = q => ok(call('POST', `drawings/${DA}/legend/preview`, q, viewer), 'preview');
+      const apply = (b, ck = qs, did = DA) => call('POST', `drawings/${did}/legend/apply`, b, ck);
+      // an item as the UI sends it: the previewed row with its handles_sha and quantity (the expect)
+      const item = (pv, id, rowId, o = {}) => {
+        const x = pv.rows.find(y => y.id === id);
+        return { rowKey: id, row_id: rowId, metric: x.metric, ...(x.nested !== undefined ? { nested: x.nested } : {}), handles_sha: x.handles_sha, expect_qty: x.qty, ...o };
+      };
+      const snap = () => JSON.stringify([db.prepare('SELECT * FROM measurements WHERE tender_id=? ORDER BY id').all(TA),
+        db.prepare('SELECT h.* FROM measurement_handles h JOIN measurements m ON m.id=h.measurement_id WHERE m.tender_id=? ORDER BY h.rowid').all(TA),
+        db.prepare('SELECT id, qty FROM tender_rows WHERE tender_id=? ORDER BY id').all(TA), db.prepare('SELECT COUNT(*) n FROM audit_log').get().n]);
+      const p = await preview(BOX), row = id => p.rows.find(x => x.id === id);
+      let s0 = snap(), r;
+      // who: admin / qs only (a viewer previews but never saves)
+      r = await apply({ ...BOX, items: [item(p, 'b3', rM2)] }, viewer); assert.strictEqual(r.s, 403, 'viewer → 403');
+      r = await apply({ ...BOX, items: [item(p, 'b3', rM2)] }, ''); assert.strictEqual(r.s, 401, 'signed in only');
+      // the request: 400 before any search
+      for (const [b, msg] of [[{ ...BOX }, /items is required/], [{ ...BOX, items: [] }, /items must be a list of 1 to 200/],
+        [{ ...BOX, items: [{ ...item(p, 'b3', rM2), new_row: { description: 'Fake new row', unit: 'm2' } }] }, /new_row is not supported here: create the take-off row first/],
+        [{ ...BOX, items: [{ ...item(p, 'b3', rM2), expect_qty: undefined }] }, /expect_qty/], [{ ...BOX, items: [item(p, 'b3', rM2, { handles_sha: 'x' })] }, /handles_sha/],
+        [{ ...BOX, items: [item(p, 'b3', rM2), item(p, 'b3', rNr)] }, /b3 is in two items/], [{ ...BOX, items: [item(p, 'b3', rM2, { label: 'x'.repeat(201) })] }, /label must be text of at most 200/],
+        [{ ...BOX, items: [item(p, 'b3', rM2, { width: 2 })] }, /unknown item field: width/], [{ ...BOX, items: [item(p, 'b3', rM2, { confirm_duplicate: 'yes' })] }, /confirm_duplicate must be true or false/],
+        [{ ...BOX, row: 'b3', items: [item(p, 'b3', rM2)] }, /unknown field: row/], [{ source: 'box', items: [item(p, 'b3', rM2)] }, /rect/]]) {
+        r = await apply(b);
+        assert.strictEqual(r.s, 400, JSON.stringify(b).slice(0, 120)); assert.match(r.j.error, msg);
+      }
+      // after the search: a text without a sample, a row of another tender, a count onto an m2 row (the unit refusal, never "fixed")
+      r = await apply({ ...BOX, items: [{ rowKey: 'b1', row_id: rM2, metric: 'area', handles_sha: 'a'.repeat(64), expect_qty: 0 }] });
+      assert.strictEqual(r.s, 400); assert.strictEqual(r.j.error, 'legend row b1 has no sample: nothing to save');
+      r = await apply({ ...BOX, items: [item(p, 'b3', 999999)] });
+      assert.strictEqual(r.s, 400); assert.deepStrictEqual(r.j, { error: 'row not found in this tender', item: 'b3' });
+      r = await apply({ ...BOX, items: [item(p, 'b3', rM2), item(p, 'b2', rM2)] });
+      assert.strictEqual(r.s, 400); assert.deepStrictEqual(r.j, { error: 'unit mismatch — add width/depth', row_unit: 'm2', qty_unit: 'nr', item: 'b2' });
+      assert.strictEqual(snap(), s0, 'nothing saved');
+      // R18: a stale expect (qty, handles, metric, a row that is gone) → 409 with the fresh preview, nothing saved
+      for (const [it, what] of [[item(p, 'b4', rM, { expect_qty: row('b4').qty * (1 + 1e-6) }), 'qty'], [item(p, 'b4', rM, { handles_sha: row('b3').handles_sha }), 'handles'],
+        [item(p, 'b6', rM, { metric: 'closed_perimeter' }), 'metric'], [{ ...item(p, 'b4', rM), rowKey: 'b9' }, 'row gone'], [item(p, 'b2', rNr, { nested: true }), 'nested']]) {
+        r = await apply({ ...BOX, items: [item(p, 'b3', rM2), it] });
+        assert.strictEqual(r.s, 409, what + ' ' + JSON.stringify(r.j).slice(0, 200));
+        assert.strictEqual(r.j.error, 'the legend changed: review the preview again', what);
+        assert.deepStrictEqual({ ...r.j, error: undefined }, { ...p, error: undefined }, what + ': the fresh preview, in the preview shape');
+      }
+      assert.strictEqual(snap(), s0, 'nothing saved');
+      // a pending replacement and an approved tender → 409
+      const pend = Number(db.prepare("INSERT INTO drawings(tender_id,kind,name,sha256,bytes,status,units,pending,replaces_id,created) VALUES(?,'dxf','v2',?,1,'ready','cm',1,?,'x')").run(TA, db.prepare('SELECT sha256 FROM drawings WHERE id=?').get(DA).sha256, DA).lastInsertRowid);
+      r = await apply({ ...BOX, items: [item(p, 'b3', rM2)] }); assert.strictEqual(r.s, 409); assert.match(r.j.error, /a replacement is pending/);
+      r = await apply({ ...BOX, items: [item(p, 'b3', rM2)] }, qs, pend); assert.strictEqual(r.s, 409); assert.match(r.j.error, /pending replacement/);
+      db.prepare('DELETE FROM drawings WHERE id=?').run(pend);
+      db.prepare("UPDATE tenders SET status='approved' WHERE id=?").run(TA);
+      r = await apply({ ...BOX, items: [item(p, 'b3', rM2)] }); assert.strictEqual(r.s, 409); assert.match(r.j.error, /tender is approved/);
+      db.prepare("UPDATE tenders SET status='draft' WHERE id=?").run(TA);
+      // the window between the search and the tx: units changed meanwhile → 409, nothing saved
+      {
+        const H = ctx.drawings._hooks; let raced = null;
+        H.beforeLegendApplyTx = async () => { if (!raced) raced = await call('PUT', `drawings/${DA}/units`, { units: 'mm' }, qs); };
+        try { r = await apply({ ...BOX, items: [item(p, 'b3', rM2)] }); } finally { H.beforeLegendApplyTx = null; }
+        assert.strictEqual(raced.s, 200, JSON.stringify(raced.j));
+        assert.strictEqual(r.s, 409); assert.strictEqual(r.j.error, 'the drawing changed: try again');
+        const noAudit = x => JSON.stringify(JSON.parse(x).slice(0, 3));   // the two unit changes are audited
+        assert.strictEqual(noAudit(snap()), noAudit(s0), 'nothing saved');
+        await ok(call('PUT', `drawings/${DA}/units`, { units: 'cm' }, qs), 'units back');
+        s0 = snap();
+      }
+      // gates: one 409 for the whole save, every gate each item needs; all or nothing
+      {
+        const lp = await preview(LOOSE), lr = id => lp.rows.find(x => x.id === id);
+        assert.deepStrictEqual([lr('b4').flags.cross_rows, lr('b5').flags.cross_rows], [['b5'], ['b4']], 'K4 is in both rows');
+        // K4 in two items is a duplicate on both (even on two rows); b5 also needs the odd unit confirmed; b3 is fine but waits
+        r = await apply({ ...LOOSE, items: [item(lp, 'b3', rM2, { expect_qty: lr('b3').qty * (1 + 1e-12) }), item(lp, 'b4', rM), item(lp, 'b5', rOdd)] });
+        assert.strictEqual(r.s, 409, JSON.stringify(r.j));
+        assert.strictEqual(r.j.error, 'confirm the checks of the legend items'); assert.strictEqual(r.j.code, 'confirm_checks');
+        assert.deepStrictEqual(r.j.items.map(x => [x.item, x.row_id, x.gates]), [['b4', rM, ['duplicate']], ['b5', rOdd, ['duplicate', 'uom']]]);
+        assert.deepStrictEqual(r.j.items[0].counts, { dropped: 0, area_null: 0, approx: 0, duplicates: 1, cross_items: 1, overlapping: 0 });
+        assert.deepStrictEqual([r.j.items[1].row_unit, r.j.items[1].qty_unit], ['lin.ft', 'm']);
+        assert.strictEqual(snap(), s0, 'all or nothing: b3 is not saved either');
+        // confirming one side of the duplicate is not enough
+        r = await apply({ ...LOOSE, items: [item(lp, 'b3', rM2), item(lp, 'b4', rM, { confirm_duplicate: true }), item(lp, 'b5', rOdd, { confirm_uom: true })] });
+        assert.strictEqual(r.s, 409); assert.deepStrictEqual(r.j.items.map(x => [x.item, x.gates]), [['b5', ['duplicate']]]);
+        assert.strictEqual(snap(), s0, 'nothing saved');
+      }
+      // save 4 items: always a fresh search (never the cached preview); a row whose totals do not fit one reply is searched
+      // again for that row only; each quantity is exactly the previewed one
+      const W = ctx.drawings._workers, LIM = ctx.drawings._legendLimits, chars0 = LIM.chars;
+      await preview(BOX);   // cached
+      const w0 = W.started, measure0 = audits('measure').length;
+      let saved;
+      LIM.chars = 6;
+      try {
+        saved = await ok(apply({ ...BOX, items: [item(p, 'b2', rNr), item(p, 'b3', rM2, { label: '  Fake paving label ' }), item(p, 'b4', rM), item(p, 'b6', rImp)] }), 'apply');
+      } finally { LIM.chars = chars0; }
+      assert.strictEqual(W.started - w0, 5, 'one fresh search, then each of the 4 rows that did not fit, for that row only');
+      assert.deepStrictEqual(saved.measurements.map(x => [x.item, x.row_id, x.qty, x.qty_unit, x.handles_count]),
+        [['b2', rNr, row('b2').qty, 'nr', 3], ['b3', rM2, row('b3').qty, 'm2', 2], ['b4', rM, row('b4').qty, 'm', 2], ['b6', rImp, row('b6').qty, 'm2', 2]]);
+      const qtyOf = id => db.prepare('SELECT qty FROM tender_rows WHERE id=?').get(id).qty;
+      assert.strictEqual(qtyOf(rNr), row('b2').qty, 'row qty = preview qty'); assert.strictEqual(qtyOf(rM2), row('b3').qty); assert.strictEqual(qtyOf(rM), row('b4').qty);
+      assert.deepStrictEqual(saved.rows, [{ row_id: rNr, row_qty: row('b2').qty }, { row_id: rM2, row_qty: row('b3').qty }, { row_id: rM, row_qty: row('b4').qty }, { row_id: rImp, row_qty: null }]);
+      // the imported row keeps the client qty; the legend quantity is its measured qty
+      assert.strictEqual(qtyOf(rImp), 95);
+      const vi = (await ok(call('GET', `tenders/${TA}/rows`, null, viewer), 'rows')).find(x => x.id === rImp);
+      assert.strictEqual(vi.qty, 95); assert.strictEqual(vi.measured_qty, row('b6').qty); assert.strictEqual(vi.measured_unit, 'm2');
+      // ordinary selection measurements: tool, label (the legend text unless edited), base, handles + geomKeys
+      const ms = saved.measurements.map(x => db.prepare('SELECT * FROM measurements WHERE id=?').get(x.id));
+      assert.deepStrictEqual(ms.map(m => [m.tool, m.label, m.metric, m.nested, m.base, m.qty, m.factor, m.width, m.depth, m.uom_confirmed, m.incomplete, m.duplicate, m.mixed, m.created_by]),
+        [['dxf_selection', 'LIGHT POLE', 'count', 0, 3, 3, 1, null, null, 0, 0, 0, 0, 'qs1'], ['dxf_selection', 'Fake paving label', 'area', 0, row('b3').qty, row('b3').qty, 1, null, null, 0, 0, 0, 0, 'qs1'],
+          ['dxf_selection', 'KERB', 'open_length', 0, row('b4').qty, row('b4').qty, 1, null, null, 0, 0, 0, 0, 'qs1'], ['dxf_selection', 'أسفلت طرق', 'area', 0, row('b6').qty, row('b6').qty, 1, null, null, 0, 0, 0, 0, 'qs1']]);
+      const keysOf = id => db.prepare('SELECT handle, geom_key FROM measurement_handles WHERE measurement_id=? ORDER BY rowid').all(id).map(y => ({ ...y }));
+      assert.deepStrictEqual(ms.map(m => keysOf(m.id).map(k => k.handle)), [['P1', 'P2', 'P3'], ['H1', 'H2'], ['K1', 'K2'], ['A1', 'A2']]);
+      assert.ok(ms.every(m => keysOf(m.id).every(k => typeof k.geom_key === 'string' && k.geom_key)), 'geomKeys stored');
+      assert.deepStrictEqual(JSON.parse(ms[0].selection_summary), { metric: 'count', by_layer: { LIGHTING: 3 }, skipped: 0, nested: false, blocks: [{ layer: 'LIGHTING', block: 'LP', top: 3, nested: 0, count: 3 }] });
+      // the same numbers as a manual selection of the same entities (one formula)
+      {
+        const man = await ok(call('POST', `drawings/${DA}/measurements`, { tool: 'dxf_selection', row_id: rM, handles: ['K1', 'K2'], metric: 'open_length', confirm_overlap: true }, qs), 'manual selection');
+        assert.strictEqual(man.qty, ms[2].qty); assert.deepStrictEqual(keysOf(man.id), keysOf(ms[2].id));
+        await ok(call('DELETE', `measurements/${man.id}`, null, qs), 'delete manual');
+      }
+      // audit: one summary entry with counts (never handles or coordinates); no per-measurement entries
+      assert.deepStrictEqual(audits('legend_apply'), [{ drawing_id: DA, source: 'box', items: 4, rows: 4, by_metric: { count: 1, area: 2, open_length: 1 },
+        confirmed: { incomplete: 0, duplicate: 0, mixed_blocks: 0, uom: 0, overlap: 0 } }]);
+      assert.strictEqual(audits('measure').length, measure0 + 1, 'only the manual selection above wrote a measure entry');
+      // saved again onto the same row: the overlap gate of a selection
+      r = await apply({ ...BOX, items: [item(p, 'b3', rM2)] });
+      assert.strictEqual(r.s, 409); assert.deepStrictEqual(r.j.items.map(x => [x.item, x.gates, x.counts.overlapping]), [['b3', ['overlap'], 1]]);
+      // an imported row: its measured total must not go below 0 (a deduction stored before) → refused, nothing saved
+      db.prepare("INSERT INTO measurements(drawing_id,tender_id,row_id,tool,metric,qty,qty_unit,deduct,created,created_by) VALUES(?,?,?,'manual','area',-1000,'m2',1,'x','x')").run(DA, TA, rImp2);
+      const s1 = snap();
+      r = await apply({ ...BOX, items: [item(p, 'b7', rNr, { confirm_overlap: true }), item(p, 'b3', rImp2)] });
+      assert.strictEqual(r.s, 400, JSON.stringify(r.j)); assert.match(r.j.error, /deductions exceed the measured quantity/);
+      assert.strictEqual(snap(), s1, 'nothing saved');
+      db.prepare('DELETE FROM measurements WHERE row_id=?').run(rImp2);
+      // a revision of the drawing: the legend measurements are compared like any selection (handle + geomKey). K1 moved
+      // (same length, other geometry) → b4 blocked, keep_matched = K2 only; the others are the same.
+      {
+        const V2 = FX.legendDxf(5).replace('5\nK1\n8\nKERB\n6\nDASHED\n10\n0\n20\n0\n30\n0\n11\n100\n21\n0\n', '5\nK1\n8\nKERB\n6\nDASHED\n10\n0\n20\n5\n30\n0\n11\n100\n21\n5\n');
+        assert.notStrictEqual(V2, FX.legendDxf(5));
+        const rp = await fetch(base + `drawings/${DA}/replace?name=${encodeURIComponent('Legend apply plan B')}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', cookie: qs }, body: Buffer.from(V2) });
+        assert.strictEqual(rp.status, 202); const N = (await rp.json()).id;
+        assert.strictEqual((await waitDone(N, qs)).status, 'ready');
+        await ok(call('PUT', `drawings/${N}/units`, { units: 'cm' }, qs), 'units of the new version');
+        const c = await ok(call('GET', `drawings/${N}/compare`, null, viewer), 'compare');
+        const ci = new Map(c.items.map(x => [x.measurement_id, x]));
+        assert.deepStrictEqual([ms[0], ms[1], ms[3]].map(m => [ci.get(m.id).tool, ci.get(m.id).status, ci.get(m.id).new_qty]), [['dxf_selection', 'same', ms[0].qty], ['dxf_selection', 'same', ms[1].qty], ['dxf_selection', 'same', ms[3].qty]]);
+        const k = ci.get(ms[2].id);
+        assert.deepStrictEqual([k.status, k.reason, k.options], ['blocked', 'geometry_changed', ['delete', 'keep_matched']]);
+        assert.ok(Math.abs(k.keep_matched_qty - 0.7) < 1e-12, 'K2 only: ' + k.keep_matched_qty);
+        await ok(call('DELETE', `drawings/${N}`, null, qs), 'cancel the new version');
+      }
+      // a Rev of the tender copies them like selections: the same handles and geomKeys
+      {
+        db.prepare("UPDATE tenders SET status='approved' WHERE id=?").run(TA);
+        const rv = await ok(call('POST', `tenders/${TA}/revise`, null, qs), 'revise');
+        const after = db.prepare("SELECT * FROM measurements WHERE tender_id=? AND tool='dxf_selection' ORDER BY id").all(rv.id);
+        assert.strictEqual(after.length, ms.length);
+        after.forEach((x, i) => {
+          for (const k of ['metric', 'handles_count', 'base', 'qty', 'qty_unit', 'label', 'selection_summary']) assert.strictEqual(x[k], ms[i][k], k);
+          assert.deepStrictEqual(keysOf(x.id), keysOf(ms[i].id), 'same handles and geomKeys');
+        });
+      }
+      // a catalogue save: an anonymous block (*U…) row saves like any count; the same geometry under two handles in two
+      // items of one row is a duplicate on both (geomKey), on two rows it is not
+      {
+        const { dxf, sec, tables, layer, line, insert, block } = FX;
+        const TB = (await ok(call('POST', 'tenders', { title: 'Test Legend Catalogue', kind: 'rta' }, qs), 'tender')).id;
+        const ub = await upload(TB, 'Catalogue plan', Buffer.from(dxf([...tables([layer('EDGE-A'), layer('EDGE-B'), layer('SIGNS')]), ...sec('BLOCKS', [...block('*U1', [])]),
+          ...sec('ENTITIES', [...line('G1', 'EDGE-A', 0, 0, 10, 0), ...line('G2', 'EDGE-B', 0, 0, 10, 0), ...insert('U1', '*U1', 'SIGNS', 0, 50), ...insert('U2', '*U1', 'SIGNS', 9, 50)])])), qs);
+        assert.strictEqual((await waitDone(ub.j.id, qs)).status, 'ready');
+        await ok(call('PUT', `drawings/${ub.j.id}/units`, { units: 'm' }, qs), 'units');
+        const rowB = async (description, unit) => (await ok(call('POST', `tenders/${TB}/rows`, { description, unit }, qs), 'row')).id;
+        const rE = await rowB('Fake edging', 'm'), rE2 = await rowB('Fake edging 2', 'm'), rS = await rowB('Fake signs', 'nr');
+        const CAT = { source: 'catalogue' }, cp = await ok(call('POST', `drawings/${ub.j.id}/legend/preview`, CAT, viewer), 'catalogue');
+        const id = label => cp.rows.find(x => x.label === label).id, ap = b => apply({ ...CAT, ...b }, qs, ub.j.id);
+        assert.strictEqual(cp.rows.find(x => x.id === id('*U1')).flags.anonymous_block, true);
+        r = await ap({ items: [item(cp, id('EDGE-A'), rE), item(cp, id('EDGE-B'), rE)] });
+        assert.strictEqual(r.s, 409); assert.deepStrictEqual(r.j.items.map(x => [x.item, x.gates, x.counts.cross_items]), [[id('EDGE-A'), ['duplicate'], 1], [id('EDGE-B'), ['duplicate'], 1]]);
+        const sv = await ok(ap({ items: [item(cp, id('EDGE-A'), rE), item(cp, id('EDGE-B'), rE2), item(cp, id('*U1'), rS)] }), 'catalogue save');
+        assert.deepStrictEqual(sv.measurements.map(x => [x.row_id, x.qty, x.qty_unit]), [[rE, 10, 'm'], [rE2, 10, 'm'], [rS, 2, 'nr']]);
+        assert.deepStrictEqual(db.prepare('SELECT label, duplicate FROM measurements WHERE id IN (?, ?, ?) ORDER BY id').all(...sv.measurements.map(x => x.id)).map(x => ({ ...x })),
+          [{ label: 'EDGE-A', duplicate: 0 }, { label: 'EDGE-B', duplicate: 0 }, { label: '*U1', duplicate: 0 }]);
+      }
+    }
     // ---- restart while parsing: a drawing left 'parsing' is parsed again on start --------------------------
     {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'est-drawings-restart-'));

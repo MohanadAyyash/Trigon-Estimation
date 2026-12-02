@@ -1272,6 +1272,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     if (sub === 'units' && parts.length === 3 && method === 'PUT') { need(me, 'admin', 'qs'); mustDraft(t); dxfOnly(); notReplacing(d); notReplaced(d); return setUnits(req, res, d, t, me); }
     if (sub === 'measurements' && parts.length === 3 && method === 'POST') return createMeasurement(req, res, d, t, me);
     if (sub === 'legend' && parts.length === 4 && (parts[3] === 'preview' || parts[3] === 'handles') && method === 'POST') { need(me, 'admin', 'qs', 'viewer'); dxfOnly(); return legendApi(req, res, d, parts[3]); }
+    if (sub === 'legend' && parts.length === 4 && parts[3] === 'apply' && method === 'POST') { need(me, 'admin', 'qs'); mustDraft(t); dxfOnly(); return legendApply(req, res, d, t, me); }
     if (sub === 'replace' && parts.length === 3 && method === 'POST') { need(me, 'admin', 'qs'); mustDraft(t); return upload(req, res, url, t, me, replaceable(d.id)); }
     if (sub === 'compare' && parts.length === 3 && method === 'GET') {
       need(me, 'admin', 'qs', 'viewer');
@@ -1775,15 +1776,148 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
       const handles = x.handles_text ? x.handles_text.split('\n') : [];
       return reply(res, 200, { row: x.id, count: x.handles_count || 0, handles, truncated: (x.handles_count || 0) > handles.length });
     }
+    return reply(res, 200, previewBody(q, r, d));
+  }
+  // the preview reply from a worker result (also the fresh preview of a stale save's 409)
+  function previewBody(q, r, d) {
     const rows = r.rows.map(x => {
       if (!x.sample) return { ...x, handles_count: 0, qty: null, qty_unit: null, flags: null };
-      const { totals, cross, handles_text, handles_text_omitted, unplaced, nested_auto, anonymous_block, ...rest } = x, g = selectionGates(totals);
+      const { totals, cross, handles_text, handles_text_omitted, sel, sel_omitted, unplaced, nested_auto, anonymous_block, ...rest } = x, g = selectionGates(totals);
       return { ...rest, ...(nested_auto ? { nested_auto } : {}), used: totals.used, qty_unit: legend.QTY_UNIT[x.metric],
         flags: { incomplete: g.incomplete, dropped: totals.dropped, area_null: totals.area_null, approx: totals.approx, duplicates: g.duplicates, mixed: g.mixed,
           cross_duplicates: cross.count, cross_rows: cross.rows, too_many: x.handles_count > MAX_HANDLES, empty: !totals.used, anonymous_block: !!anonymous_block, unplaced } };
     });
     const extra = q.source === 'catalogue' ? { groups: r.groups, filtered: r.filtered, hidden: r.hidden, truncated: r.truncated } : {};
-    return reply(res, 200, { source: q.source, units: d.units, max_rows: legend.MAX_ROWS, rows, ...extra });
+    return { source: q.source, units: d.units, max_rows: legend.MAX_ROWS, rows, ...extra };
+  }
+
+  // ---- POST /drawings/:id/legend/apply (Task 4): the reviewed legend rows saved as dxf_selection measurements ----------
+  // Body: the preview request (source, rect / handle, exclude, overrides, filter, minQty) plus items: [{ rowKey (the legend
+  // row id), row_id (a take-off row of this tender), metric, nested? (block rows), handles_sha, expect_qty (the previewed
+  // row), label? (default: the legend text), confirm_incomplete? confirm_duplicate? confirm_overlap? confirm_uom?
+  // confirm_mixed_blocks? }]. The preview is searched again, fresh, in the worker (never the result cache). In one tx:
+  // 1. R18: every item's handles_sha, metric, nested and expect_qty (within 1e-9 relative) must be the fresh row's, else
+  //    409 with the fresh preview (the preview reply plus error);
+  // 2. every item goes through the selection gates (incomplete, duplicate, mixed_blocks, uom, overlap: selectionPlan /
+  //    selectionCounts / rowGates). The same handle in two items, or the same geometry (geomKey) under another handle in
+  //    two items of one row and metric family, is a duplicate on both. One 409 (code confirm_checks) lists each item that
+  //    needs a confirmation with every gate it needs; a refusal of an item (row, unit, quantity) is a 400 naming it;
+  // 3. everything is saved (insertSelection, each row recomputed: an imported row keeps its client qty, its measured
+  //    total is still checked), or nothing. One audit entry (legend_apply), counts only.
+  // A new take-off row is not made here (new_row is refused): the UI creates it with the row form first.
+  const ITEM_FIELDS = ['rowKey', 'row_id', 'metric', 'nested', 'label', 'handles_sha', 'expect_qty', 'confirm_incomplete', 'confirm_duplicate', 'confirm_overlap', 'confirm_uom', 'confirm_mixed_blocks'];
+  const ITEM_GATES = ['incomplete', 'duplicate', 'mixed_blocks', 'uom', 'overlap'];
+  function cleanItems(v) {
+    if (v === undefined) bad('items is required: the reviewed legend rows [{ rowKey, row_id, metric, handles_sha, expect_qty, … }]');
+    if (!Array.isArray(v) || v.length < 1 || v.length > legend.MAX_ROWS) bad(`items must be a list of 1 to ${legend.MAX_ROWS} legend rows`);
+    const keys = new Set();
+    return v.map(x => {
+      if (!x || typeof x !== 'object' || Array.isArray(x)) bad('each item must be an object');
+      if (x.new_row !== undefined) bad('new_row is not supported here: create the take-off row first, then choose it as row_id');
+      for (const k of Object.keys(x)) if (!ITEM_FIELDS.includes(k)) bad('unknown item field: ' + k);
+      if (typeof x.rowKey !== 'string' || !x.rowKey || x.rowKey.length > 64) bad('rowKey must be a legend row id');
+      if (keys.has(x.rowKey)) bad(`legend row ${x.rowKey} is in two items`);
+      keys.add(x.rowKey);
+      if (!SELECTION_METRICS.includes(x.metric)) bad('metric must be one of ' + SELECTION_METRICS.join(', '));
+      if (x.nested !== undefined && typeof x.nested !== 'boolean') bad('nested must be true or false');
+      if (typeof x.handles_sha !== 'string' || !/^[0-9a-f]{64}$/.test(x.handles_sha)) bad("handles_sha must be the previewed row's handles_sha");
+      if (!finNum(x.expect_qty)) bad("expect_qty must be the previewed row's qty");
+      const it = { rowKey: x.rowKey, row_id: rowIdOf(x.row_id), metric: x.metric, nested: x.nested, handles_sha: x.handles_sha, expect_qty: x.expect_qty, label: optText(x, 'label', 200) };
+      for (const g of ITEM_GATES) it['confirm_' + g] = optBool(x, 'confirm_' + g);
+      return it;
+    });
+  }
+  // what the fresh search was run on: any change before the tx → the search is stale
+  const legendInputs = x => JSON.stringify([x.sha256, x.units, x.status, x.kind, x.pending, x.replaced_by]);
+  async function legendApply(req, res, d, t, me) {
+    const { items: rawItems, ...b } = await ctx.readBody(req);
+    let q;
+    try { q = legend.cleanRequest(b); } catch (e) { if (e.legend) bad(e.message); throw e; }
+    const items = cleanItems(rawItems);
+    d = drawingRow(d.id);   // as it is now (the body was read asynchronously)
+    if (!d) bad('drawing not found', 404);
+    if (d.status !== 'ready') bad(`drawing is ${d.status}: nothing to measure yet`, 409);
+    if (d.units === null) bad('confirm the drawing units first', 409);
+    canMeasure(d);
+    const seen = legendInputs(d);
+    const r = await legendResult(d, q, undefined, items.map(it => it.rowKey));
+    const byId = new Map(r.rows.map(x => [x.id, x]));
+    const stale = () => conflictBody({ error: 'the legend changed: review the preview again', ...previewBody(q, r, d) });
+    for (const it of items) {
+      const x = byId.get(it.rowKey);
+      if (!x) stale();
+      if (!x.sample) bad(`legend row ${it.rowKey} has no sample: nothing to save`);
+      if (x.handles_sha !== it.handles_sha || x.metric !== it.metric || (it.nested !== undefined && it.nested !== !!x.nested) || !sameQty(x.qty, it.expect_qty)) stale();
+    }
+    for (const it of items) {
+      const x = byId.get(it.rowKey);
+      if (x.handles_count > MAX_HANDLES) bad(`legend row ${it.rowKey} matches ${x.handles_count} entities: more than one selection can hold (${MAX_HANDLES})`);
+      if (!x.totals.used) bad(`nothing in legend row ${it.rowKey} can be measured as ${x.metric}`);
+    }
+    // a row whose totals did not fit the reply: searched again, for that row only (as the handles route does)
+    for (const it of items) {
+      const x = byId.get(it.rowKey);
+      if (!x.sel_omitted) continue;
+      const one = await legendResult(d, q, it.rowKey, true);
+      if (!one.sel || one.handles_sha !== x.handles_sha) stale();
+      x.sel = one.sel;
+    }
+    const plans = items.map(it => {
+      const x = byId.get(it.rowKey);
+      const m = { row_id: it.row_id, tool: 'dxf_selection', metric: x.metric, nested: !!x.nested, width: null, depth: null, factor: 1, layer: null, block: null, color: null,
+        label: it.label !== null ? it.label : (x.label || '').slice(0, 200).trim() || null, qty_unit: legend.QTY_UNIT[x.metric] };
+      return { it, m, sp: selectionPlan(d, m, x.sel) };
+    });
+    // per item, its handles that another item of this save also holds (any rows), or whose geometry (geomKey) another
+    // item on the same row and metric family holds: a duplicate on both items, as crossDuplicates is against stored ones
+    const holders = new Map(), byKey = new Map(), keyOf = (P, k) => P.m.row_id + '\0' + FAMILY[P.m.metric].join() + '\0' + k;
+    plans.forEach((P, i) => P.sp.sel.used_handles.forEach((h, j) => {
+      holders.set(h, (holders.get(h) || 0) + 1);
+      const k = P.sp.sel.used_keys[j];
+      if (k !== null) { const g = keyOf(P, k); if (!byKey.has(g)) byKey.set(g, new Set()); byKey.get(g).add(i); }
+    }));
+    const crossItems = plans.map((P, i) => P.sp.sel.used_handles.reduce((n, h, j) => {
+      const k = P.sp.sel.used_keys[j];
+      return n + (holders.get(h) > 1 || (k !== null && byKey.get(keyOf(P, k)).size > 1) ? 1 : 0);
+    }, 0));
+    if (hooks.beforeLegendApplyTx) await hooks.beforeLegendApplyTx();
+    const out = tx(() => {
+      mustDraft(tenderRow(t.id));
+      const cur = drawingRow(d.id);
+      if (!cur) bad('drawing not found', 404);
+      canMeasure(cur);
+      if (legendInputs(cur) !== seen) bad('the drawing changed: try again', 409);
+      const need = [], checked = [], units = new Map();
+      plans.forEach((P, i) => {
+        const { it, m, sp } = P, named = e => { if (e.status === 400) failBody(400, { ...(e.body || { error: e.message }), item: it.rowKey }); throw e; };
+        let g;
+        try {
+          g = rowGates(m, t.id, -1);
+          if (g.uom) {
+            g.oneUnit();
+            // one unit per row also between the items of this save
+            if (units.has(m.row_id) && units.get(m.row_id) !== m.qty_unit) failBody(400, { error: `the row already has measurements in ${units.get(m.row_id)}: one unit per row`, row_unit: g.row.unit, qty_unit: m.qty_unit });
+            units.set(m.row_id, m.qty_unit);
+          }
+          selectionQty(m, sp.base);
+        } catch (e) { named(e); }
+        const c = selectionCounts(m, sp, d.sha256, t.id, crossItems[i]);
+        const fired = { incomplete: sp.gates.incomplete, duplicate: c.duplicates > 0, mixed_blocks: !!sp.gates.mixed, uom: g.uom, overlap: c.overlapping > 0 };
+        const gates = ITEM_GATES.filter(k => fired[k] && !it['confirm_' + k]);
+        if (gates.length) need.push({ item: it.rowKey, row_id: m.row_id, gates, counts: { ...c.counts, cross_items: crossItems[i] }, ...(sp.gates.mixed ? { blocks: sp.gates.mixed } : {}),
+          ...(g.uom ? { row_unit: g.row.unit, qty_unit: m.qty_unit } : {}) });
+        checked.push({ P, c, fired });
+      });
+      if (need.length) conflictBody({ error: 'confirm the checks of the legend items', code: 'confirm_checks', items: need });
+      const saved = checked.map(({ P, c, fired }) => ({ id: insertSelection(P.m, P.sp, d, t, me, fired.uom ? 1 : 0, c.duplicates), P }));
+      const rowIds = [...new Set(plans.map(P => P.m.row_id))], rows = rowIds.map(id => ({ row_id: id, row_qty: recompute(id) }));
+      const confirmed = Object.fromEntries(ITEM_GATES.map(k => [k, checked.filter(x => x.fired[k]).length]));
+      const byMetric = {};
+      for (const P of plans) byMetric[P.m.metric] = (byMetric[P.m.metric] || 0) + 1;
+      audit(me, 'legend_apply', 'drawings', d.id, { drawing_id: d.id, source: q.source, items: plans.length, rows: rowIds.length, by_metric: byMetric, confirmed });
+      return { ok: 1, measurements: saved.map(({ id, P }) => ({ id, item: P.it.rowKey, row_id: P.m.row_id, qty: P.m.qty, qty_unit: P.m.qty_unit, handles_count: P.m.handles_count })), rows };
+    });
+    return reply(res, 200, out);
   }
 
   // GET /api/measurements/:id/handles: a selection's handles, for the viewer to highlight
