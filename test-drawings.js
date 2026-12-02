@@ -1967,7 +1967,13 @@ server.listen(0, async () => {
       const mf = await fetch(`http://localhost:${server.address().port}/lib/takeoff/manual.js`);
       assert.strictEqual(mf.status, 200); assert.match(mf.headers.get('content-type'), /^text\/javascript/);
       assert.ok(Buffer.from(await mf.arrayBuffer()).equals(fs.readFileSync(path.join(__dirname, 'lib', 'takeoff', 'manual.js'))));
-      for (const p of ['lib/takeoff/calib.js', 'lib/units.js', 'server.js', 'lib/takeoff/']) assert.strictEqual((await fetch(`http://localhost:${server.address().port}/${p}`)).status, 404, p);
+      // the legend name suggestions and the unit names they read (Task 3), also from their one source
+      for (const f of [['lib', 'takeoff', 'match.js'], ['lib', 'units.js']]) {
+        const sf = await fetch(`http://localhost:${server.address().port}/${f.join('/')}`);
+        assert.strictEqual(sf.status, 200, f.join('/')); assert.match(sf.headers.get('content-type'), /^text\/javascript/);
+        assert.ok(Buffer.from(await sf.arrayBuffer()).equals(fs.readFileSync(path.join(__dirname, ...f))), f.join('/'));
+      }
+      for (const p of ['lib/takeoff/calib.js', 'lib/takeoff/legend.js', 'server.js', 'lib/takeoff/']) assert.strictEqual((await fetch(`http://localhost:${server.address().port}/${p}`)).status, 404, p);
     }
 
     // ---- final review I1: an imported row's measured total never goes below 0 (its client qty is never changed);

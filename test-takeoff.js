@@ -617,4 +617,121 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
   }
 }
 
+// ---- legend name suggestions (lib/takeoff/match.js, UMD, Task 3): the same cases in Node and in a browser-like vm ----
+{
+  const MATCH = path.join(__dirname, 'lib', 'takeoff', 'match.js'), UNITS = path.join(__dirname, 'lib', 'units.js');
+  const node = require(MATCH);
+  // the browser path: lib/units.js then lib/takeoff/match.js as plain scripts (window.TrigonUnits, window.TakeoffMatch)
+  const vm = require('vm'), sandbox = { window: {} };
+  vm.runInNewContext(fs.readFileSync(UNITS, 'utf8'), sandbox, { filename: 'units.js' });
+  vm.runInNewContext(fs.readFileSync(MATCH, 'utf8'), sandbox, { filename: 'match.js' });
+  const browser = sandbox.window.TakeoffMatch;
+  assert.ok(browser && typeof browser.suggestRows === 'function', 'the UMD sets window.TakeoffMatch');
+  assert.strictEqual(sandbox.window.TrigonUnits.normUom('Sq.M'), 'm2', 'the UMD sets window.TrigonUnits');
+  assert.strictEqual(sandbox.module, undefined); assert.strictEqual(typeof sandbox.require, 'undefined');
+  // without lib/units.js the browser gets a clear error, not a wrong unit
+  const bare = { window: {} };
+  vm.runInNewContext(fs.readFileSync(MATCH, 'utf8'), bare, { filename: 'match.js' });
+  assert.throws(() => bare.window.TakeoffMatch.suggestRows('kerb', [{ description: 'kerb', unit: 'm' }], 'open_length'), /load \/lib\/units\.js/);
+  // legend.js uses this one normaliser (behaviour unchanged: see the normFind tests above)
+  assert.strictEqual(require('./lib/takeoff/legend.js').normFind, node.normFind);
+
+  let id = 0;
+  const row = (description, unit, more) => Object.assign({ id: ++id, no: 'A.' + id, description, unit, is_heading: 0, source: 'import' }, more);
+  for (const [where, M] of [['node', node], ['vm', browser]]) {
+    const plain = v => JSON.parse(JSON.stringify(v));
+    // Array.from: a node-realm array (vm arrays fail deepStrictEqual)
+    const sug = (label, rows, metric) => Array.from(M.suggestRows(label, rows, metric), s => ({ d: s.row.description, i: s.index, compat: s.compat, unit: s.unit, score: s.score }));
+    const top = (label, rows, metric) => sug(label, rows, metric).map(s => s.d);
+    const tok = s => plain(M.labelTokens(s));
+
+    // label cleaning: bound xref, CAD prefixes, noise words, lone layer numbers; TYPE 01 kept (as 1)
+    assert.deepStrictEqual(tok('PRJ$0$XR$0$LA-PAVING TYPE 01 HATCH'), ['#paving', 'type', '1'], where);
+    assert.deepStrictEqual(tok('A-LAWN_HTCH 2'), ['#lawn'], where);
+    assert.deepStrictEqual(tok('CT-ROAD MARKING 3'), ['road', 'marking'], where);
+    assert.deepStrictEqual(tok('L-TREES PATT'), ['tree'], where);
+    assert.deepStrictEqual(tok('S-PATT LINE'), [], where);
+    assert.deepStrictEqual(tok('بلاط نوع ٠١'), ['#paving', 'نوع', '1'], where + ' Arabic-Indic digits, نوع keeps its number');
+    assert.deepStrictEqual(tok('ALUMINIUM BOXES'), ['aluminium', 'box'], where + ' plural es');
+    assert.deepStrictEqual(tok('GLASS'), ['glass'], where + ' ss is not a plural');
+    // Arabic: tashkeel, tatweel, alef forms, a leading ال, endings ات / ين / ة
+    assert.deepStrictEqual(tok('الإنـــارات'), ['انار'], where);
+    assert.deepStrictEqual(tok('إِنارة'), ['انار'], where);
+    assert.deepStrictEqual(tok('المقاولين'), ['مقاول'], where);
+    assert.deepStrictEqual(plain(M.textTokens('Lay-on-back kerb / بردورة')), ['lay', 'back', '#kerb', '#kerb'], where);
+    assert.deepStrictEqual(M.suggestRows('S-PATT LINE', [row('Line marking', 'm')], 'open_length').length, 0, where + ' an empty label suggests nothing');
+
+    // «عمود إنارة» ↔ "Street light pole / عمود انارة" (a count → nr)
+    const poles = [row('Kerb stone 150x300 / بردورة', 'm'), row('Street light pole / عمود انارة', 'nr'), row('Light fittings / وحدات انارة', 'nr'), row('Planting / زراعة', 'm2')];
+    let r = sug('عمود إنارة', poles, 'count');
+    assert.strictEqual(r[0].d, 'Street light pole / عمود انارة', where); assert.strictEqual(r[0].compat, 'compatible'); assert.strictEqual(r[0].unit, 'nr');
+    assert.strictEqual(r[0].i, 1); assert.ok(r[0].score > 0.5, where + ' score ' + r[0].score);
+    assert.strictEqual(top('LIGHT POLE', poles, 'count')[0], 'Street light pole / عمود انارة', where + ' English label, same row');
+    // "Kerb stone" finds the bilingual row first; a word with no synonym crosses languages only through a bilingual row
+    const kerbs = [row('بردورة خرسانية', 'm'), row('Precast kerb stone / بردورة خرسانية', 'm')];
+    assert.deepStrictEqual(top('Kerb stone', kerbs, 'open_length'), ['Precast kerb stone / بردورة خرسانية', 'بردورة خرسانية'], where);
+    const marks = [row('دهان خطوط الطرق', 'm'), row('Road marking paint / دهان خطوط الطرق', 'm'), row('Road marking paint', 'm')];
+    assert.deepStrictEqual(top('ROAD MARKING', marks, 'open_length'), ['Road marking paint', 'Road marking paint / دهان خطوط الطرق'], where + ' the Arabic-only row is not suggested');
+    assert.deepStrictEqual(top('دهان خطوط', marks, 'open_length'), ['دهان خطوط الطرق', 'Road marking paint / دهان خطوط الطرق'], where + ' the English-only row is not suggested');
+    // synonyms: "Lay-on-back curb" takes the kerb row only because kerb / curb are one word (without them "edge" would win)
+    const lob = [row('Lay-on-back edge', 'm'), row('Lay-on-back kerb / بردورة', 'm')];
+    r = sug('Lay-on-back curb', lob, 'open_length');
+    assert.deepStrictEqual(r.map(s => s.d), ['Lay-on-back kerb / بردورة', 'Lay-on-back edge'], where); assert.strictEqual(r[0].score, 1, where);
+    // mixed rows: an English label and an Arabic label find the same row
+    const inter = [row('Asphalt wearing course 50mm / طبقة اسفلت', 'm2'), row('Interlock paving 80mm grey / بلاط انترلوك رمادي', 'm2'), row('Lawn / نجيل', 'm2')];
+    for (const l of ['INTERLOCK', 'إنترلوك', 'L-INTERLOCK PAVING 2', 'البلاط الإنترلوك']) assert.strictEqual(top(l, inter, 'area')[0], inter[1].description, where + ' ' + l);
+    assert.strictEqual(top('عشب', inter, 'area')[0], 'Lawn / نجيل', where + ' lawn: عشب = نجيل');
+    assert.strictEqual(top('ASPHALT HATCH', inter, 'area')[0], inter[0].description, where);
+    // TYPE 01 matches "Paving type 01" before "Paving type 02"
+    const types = [row('Paving type 02', 'm2'), row('Paving type 01', 'm2')];
+    r = sug('LA-PAVING TYPE 01', types, 'area');
+    assert.deepStrictEqual(r.map(s => s.d), ['Paving type 01', 'Paving type 02'], where); assert.strictEqual(r[0].score, 1, where);
+    // a misspelling counts through trigrams only when close
+    assert.deepStrictEqual(top('INTERLOK', inter, 'area'), [inter[1].description], where + ' misspelling');
+    assert.deepStrictEqual(top('TREES', inter, 'area'), [], where + ' nothing in common: no suggestion');
+
+    // units: an m² row is never first for a count, even with the higher score; unknown before incompatible; ls never
+    const units = [row('Manhole cover / غطاء غرفة تفتيش', 'm2'), row('Manhole / غرفة تفتيش', 'L.S'), row('Manhole cover heavy duty', 'set'), row('Manholes, covers and frames', 'No.')];
+    r = sug('MANHOLE COVER', units, 'count');
+    assert.deepStrictEqual(r.map(s => [s.i, s.compat, s.unit]), [[3, 'compatible', 'nr'], [2, 'unknown', null], [0, 'incompatible', 'm2']], where);
+    assert.ok(r[2].score > r[0].score, where + ' the m2 row scores higher but comes last');
+    assert.ok(!sug('MANHOLE', units, 'count').some(s => s.i === 1), where + ' a lump-sum row is never suggested');
+    // the metric decides the unit: open_length and closed_perimeter → m, area → m2
+    const mx = [row('Kerb', 'm2'), row('Kerb', 'm')];
+    for (const m of ['open_length', 'closed_perimeter']) assert.deepStrictEqual(sug('KERB', mx, m).map(s => [s.i, s.compat]), [[1, 'compatible'], [0, 'incompatible']], where + ' ' + m);
+    assert.deepStrictEqual(sug('KERB', mx, 'area').map(s => [s.i, s.compat]), [[0, 'compatible'], [1, 'incompatible']], where);
+    // headings and rows without text are skipped; at most 3; ties keep row order
+    const ties = [row('Kerb', 'm', { is_heading: 1 }), row(null, 'm'), row('Kerb', 'm', { source: 'takeoff' }), row('Kerb', 'm'), row('kerbs', 'm'), row('KERB', 'm')];
+    r = sug('KERB', ties, 'open_length');
+    assert.deepStrictEqual(r.map(s => [s.i, s.score]), [[2, 1], [3, 1], [4, 1]], where + ' ties');
+    assert.deepStrictEqual(sug('KERB', ties.slice().reverse(), 'open_length').map(s => s.i), [0, 1, 2], where + ' reversed rows, reversed order');
+    // suggestions only: the rows are not changed, the label is not changed
+    const before = JSON.stringify(ties);
+    M.suggestRows('KERB', ties, 'open_length');
+    assert.strictEqual(JSON.stringify(ties), before, where + ' rows unchanged');
+    // a row edited after a call: the next call sees the new text and unit
+    const ed = [row('Kerb', 'm'), row('Paving', 'm2')];
+    assert.strictEqual(top('INTERLOCK', ed, 'area').length, 0, where);
+    ed[1].description = 'Interlock'; assert.deepStrictEqual(top('INTERLOCK', ed, 'area'), ['Interlock'], where + ' text edited');
+    ed[1].unit = 'm'; assert.strictEqual(sug('INTERLOCK', ed, 'area')[0].compat, 'incompatible', where + ' unit edited');
+    ed[0] = row('Interlock blocks', 'm2'); assert.strictEqual(sug('INTERLOCK', ed, 'area')[0].d, 'Interlock blocks', where + ' row replaced');
+    assert.throws(() => M.suggestRows('KERB', ed, 'volume'), /unknown metric/, where);
+    assert.throws(() => M.suggestRows('KERB', null, 'count'), /rows must be a list/, where);
+  }
+
+  // speed: 2000 rows × 200 labels, deterministic
+  const words = ['kerb', 'paving', 'interlock', 'asphalt', 'planting', 'lawn', 'light', 'pole', 'manhole', 'cover', 'precast', 'concrete',
+    'grey', 'red', 'type', 'road', 'marking', 'بردورة', 'بلاط', 'انترلوك', 'خرسانية', 'زراعة', 'عمود', 'انارة', 'طبقة', 'رمادي'];
+  const units = ['m', 'm2', 'nr', 'ls', 'set', 'm3'];
+  const big = Array.from({ length: 2000 }, (_, k) => row(Array.from({ length: 4 + k % 9 }, (_, j) => words[(k * 7 + j * 13) % words.length]).join(' ') + ' item ' + k, units[k % units.length]));
+  const labels = Array.from({ length: 200 }, (_, k) => 'LA-' + words[k % words.length].toUpperCase() + ' ' + words[(k * 5) % words.length] + ' TYPE ' + (k % 7));
+  const t0 = process.hrtime.bigint();
+  const res = labels.map((l, k) => node.suggestRows(l, big, ['count', 'area', 'open_length', 'closed_perimeter'][k % 4]));
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.ok(ms < 1000, `2000 rows × 200 labels took ${ms.toFixed(0)} ms`);
+  assert.ok(res.every(x => x.length === 3), 'every label has 3 suggestions');
+  assert.deepStrictEqual(labels.map((l, k) => node.suggestRows(l, big, ['count', 'area', 'open_length', 'closed_perimeter'][k % 4]).map(s => s.index)), res.map(x => x.map(s => s.index)), 'deterministic');
+  console.log(`  suggestions: 2000 rows × 200 labels in ${ms.toFixed(0)} ms`);
+}
+
 console.log('takeoff ok');
