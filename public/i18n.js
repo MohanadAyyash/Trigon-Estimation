@@ -248,7 +248,7 @@ const I18N = {
     rp_measured: 'Measured', rp_diff_pct: 'Difference %', rp_note: 'Note', rp_kind: 'Kind', rp_units_scale: 'Units / scale', rp_sha: 'SHA-256 (short)',
     rp_uploaded_by: 'Uploaded by', rp_uploaded_at: 'Uploaded at', rp_replaced_by: 'Replaced by', rp_regions: 'calibrated regions: {n}',
     // quantities by legend (batch 5)
-    lg_open: 'Quantities by legend…', lg_title: 'Quantities by legend', lg_close: 'Close',
+    lg_open: 'Quantities by legend…', lg_title: 'Quantities by legend', lg_close: 'Close', lg_hidden_line: 'a hidden line',
     lg_help: 'Read the drawing\'s legend, pick a sample element, or list every group of the drawing. Nothing is saved until you review the lines, choose their take-off rows and press Save. Click a line to zoom to its matches.',
     lg_src_box: 'Read the legend box', lg_src_pick: 'Pick a sample', lg_src_cat: 'Catalogue of this drawing',
     lg_drag_box: 'Drag a box around the legend on the drawing.', lg_click_sample: 'Click an element of the drawing to use as the sample.',
@@ -520,7 +520,7 @@ const I18N = {
     rp_src_import: 'BOQ العميل', rp_from_lines: 'من الأسطر', rp_from_measurements: 'من القياسات', rp_total: 'الإجمالي', rp_client_qty: 'كمية العميل',
     rp_measured: 'المقيس', rp_diff_pct: 'الفرق %', rp_note: 'ملاحظة', rp_kind: 'النوع', rp_units_scale: 'الوحدات / المقياس', rp_sha: 'SHA-256 (مختصر)',
     rp_uploaded_by: 'رفعه', rp_uploaded_at: 'تاريخ الرفع', rp_replaced_by: 'استُبدل بـ', rp_regions: 'مناطق معايَرة: {n}',
-    lg_open: 'كميات حسب الليجند…', lg_title: 'كميات حسب الليجند', lg_close: 'إغلاق',
+    lg_open: 'كميات حسب الليجند…', lg_title: 'كميات حسب الليجند', lg_close: 'إغلاق', lg_hidden_line: 'سطر مخفي',
     lg_help: 'اقرأ ليجند المخطط، أو اختر عنصراً كعيّنة، أو اعرض كل مجموعات المخطط. لا يُحفظ شيء حتى تراجع الأسطر وتختار بنود القياس وتضغط حفظ. انقر سطراً للتكبير على عناصره.',
     lg_src_box: 'قراءة مربع الليجند', lg_src_pick: 'اختيار عيّنة', lg_src_cat: 'فهرس هذا المخطط',
     lg_drag_box: 'اسحب مربعاً حول الليجند على المخطط.', lg_click_sample: 'انقر عنصراً في المخطط لاستخدامه كعيّنة.',

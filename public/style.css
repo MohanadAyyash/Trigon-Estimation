@@ -132,9 +132,9 @@ tr.selected td { font-weight: 600; background: var(--info-bg); }
 .lg-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 4px; border-radius: 10px; color: #fff; font-weight: 700; font-size: 11px; cursor: zoom-in; }
 .lg-swatch { vertical-align: middle; }
 .lg-sig { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
-.lg-label { width: 11em; }
-.lg-rowsel { width: 16em; }
-.lg-sample { min-width: 9em; }
+.lg-label { width: 9em; }
+.lg-rowsel { width: 11em; }
+.lg-sample { min-width: 8em; }
 .lg-panel td.lg-qty { white-space: nowrap; }
 .lg-flag { cursor: help; margin-bottom: 2px; }
 .lg-confirm .field.check { margin-top: 4px; }

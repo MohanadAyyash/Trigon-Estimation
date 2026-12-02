@@ -1205,9 +1205,13 @@
   const LG_FIELDS = { block: ['block', 'layer'], hatch: ['pattern', 'gradient', 'color', 'layer'], line: ['layer', 'linetype', 'color'], closed: ['layer', 'linetype', 'color'] };
   function legendPanel(c) {
     const { d, R, eng, rows } = c;
-    const st = { src: null, rect: null, handle: null, exclude: [], overrides: {}, filter: '', minQty: undefined, shown: null, ui: new Map(), gen: 0, marksGen: 0, waiting: null, dead: false };
+    const st = { src: null, rect: null, handle: null, exclude: [], overrides: {}, filter: '', minQty: undefined, shown: null, shownGen: 0, ui: new Map(), gen: 0, marksGen: 0, waiting: null, dead: false };
     const handlesCache = new Map();   // request + row + handles_sha -> entity indices (display file)
-    let marks = [], debounce = 0;
+    let marks = [], debounce = 0, debouncing = false;
+    // Save only for the preview on screen being the latest one asked for: a change still on its way (a metric, a toggle,
+    // an exclude area, a typed search waiting for its debounce, a 429 backoff) would otherwise save the earlier request
+    const current = () => !!st.shown && st.shownGen === st.gen && !debouncing;
+    const saveState = () => { if (saveBtn) saveBtn.disabled = !current(); };
     const status = h('p', { id: 'lg-status', class: 'muted small' }), busyEl = h('p', { id: 'lg-busy', class: 'warn small', hidden: true }, t('lg_busy'));
     const note = h('div', { id: 'lg-note' }), msg = h('div', { id: 'lg-msg' }), info = h('p', { id: 'lg-cat-info', class: 'muted small' });
     const say = (text, cls) => { status.className = cls || 'muted small'; status.textContent = text || ''; };
@@ -1244,6 +1248,9 @@
       c.capture(mode, { done: x => { st.waiting = null; if (!st.dead) done(x); }, cancel: () => { st.waiting = null; if (!st.dead) say(''); } });
     }
     function endWait() { if (st.waiting) { st.waiting = null; c.endCapture(); } }
+    // Esc while waiting for a box or a click: back to Select, nothing asked
+    const onKey = e => { if (e.key === 'Escape' && st.waiting && !st.dead) { endWait(); say(''); eng.requestDraw(); } };
+    window.addEventListener('keydown', onKey);
     function addExclude() {
       wait('box', t('lg_drag_exclude'), r => { st.exclude.push(r); showExcl(); if (st.src) run(); else say(''); });
     }
@@ -1292,6 +1299,7 @@
     async function run() {
       if (!st.src) return;
       const g = ++st.gen;
+      saveState();
       el.setAttribute('data-marks', 'pending');
       say(t('lg_loading'));
       let q = request(), body;
@@ -1326,10 +1334,18 @@
     // a change of a line (its row, metric, signature, inclusion) drops its confirmations: they were for the earlier choice
     const changed = u => { u.need = null; u.confirms = {}; };
     function show(q, body, stale) {
-      st.shown = { q, body };
+      const before = st.shown ? new Map(st.shown.body.rows.map(r => [r.id, r])) : new Map();
+      st.shown = { q, body }; st.shownGen = st.gen;
       const ids = new Set(body.rows.map(r => r.id));
       for (const k of [...st.ui.keys()]) if (!ids.has(k)) st.ui.delete(k);
-      if (stale) for (const u of st.ui.values()) changed(u);
+      // stale: the confirmations go; a row choice stays only on a line that is still the same legend text and sample
+      if (stale) for (const r of body.rows) {
+        const u = st.ui.get(r.id), o = before.get(r.id);
+        if (!u) continue;
+        changed(u);
+        const hd = x => x.sample ? x.sample.handle : null;
+        if (!o || o.text !== r.text || hd(o) !== hd(r)) { u.row_id = ''; u.newRow = false; u.inc = false; }
+      }
       note.replaceChildren(...(stale ? [h('p', { class: 'warn', id: 'lg-stale' }, t('lg_stale'))] : []));
       info.textContent = body.source === 'catalogue' ? t('lg_cat_info', { shown: visible().length, groups: body.groups || 0, hidden: body.hidden || 0,
         filtered: body.filtered || 0, truncated: body.truncated || 0 }) : '';
@@ -1338,7 +1354,7 @@
     function render() {
       const list = visible(), numOf = new Map(list.map((r, k) => [r.id, k + 1]));
       tableEl.hidden = false;
-      if (saveBtn) saveBtn.hidden = !list.some(r => r.sample);
+      if (saveBtn) { saveBtn.hidden = !list.some(r => r.sample); saveState(); }
       tbody.replaceChildren(...(list.length ? list.map((r, k) => lineRow(r, k, numOf)) : [h('tr', null, h('td', { colspan: 9, class: 'muted' }, t('lg_no_rows')))]));
       const seen = new Set();
       for (const r of list) for (const f of flagsOf(r, numOf)) seen.add(f.key);
@@ -1355,7 +1371,12 @@
       if (f.incomplete) out.push({ key: 'incomplete', text: t('lg_f_incomplete'), why: t('lg_fx_incomplete', { a: f.area_null || 0, b: f.approx || 0, c: f.dropped || 0 }) });
       if (f.unplaced > 0) out.push({ key: 'unplaced', text: t('lg_f_unplaced', { n: f.unplaced }), why: t('lg_fx_unplaced') });
       if (f.duplicates > 0) out.push({ key: 'duplicate', text: t('lg_f_duplicate', { n: f.duplicates }), why: t('lg_fx_duplicate') });
-      if (f.cross_duplicates > 0) out.push({ key: 'cross', text: t('lg_f_cross', { rows: (f.cross_rows || []).map(id => numOf.get(id) || id).join(', ') }), why: t('lg_fx_cross', { n: f.cross_duplicates }) });
+      if (f.cross_duplicates > 0) {
+        // the other lines by their numbers; a line not shown (a catalogue row left out) is "a hidden line", never its id
+        const ids = f.cross_rows || [], nos = ids.map(id => numOf.get(id)).filter(n => n !== undefined);
+        const rowsTxt = [...nos.map(String), ...(nos.length < ids.length ? [t('lg_hidden_line')] : [])].join(', ');
+        out.push({ key: 'cross', text: t('lg_f_cross', { rows: rowsTxt }), why: t('lg_fx_cross', { n: f.cross_duplicates }) });
+      }
       if (f.mixed) out.push({ key: 'mixed', text: t('lg_f_mixed'), why: t('lg_fx_mixed') });
       if (r.nested_auto) out.push({ key: 'nested_auto', text: t('lg_f_nested_auto'), why: t('lg_fx_nested_auto') });
       if (f.anonymous_block) out.push({ key: 'anonymous_block', text: t('lg_f_anonymous'), why: t('lg_fx_anonymous') });
@@ -1413,6 +1434,10 @@
         h('option', { value: 'new' }, t('lg_new_row')));
       s.value = u.newRow ? 'new' : u.row_id;
       const out = [s];
+      // the chosen row's score when it was a suggestion
+      const chosen = u.row_id ? sugg.find(x => String(x.row.id) === u.row_id) : null;
+      if (chosen) out.push(h('div', { class: 'small muted lg-pick-score' }, t('lg_score', { pct: Math.round(chosen.score * 100) }),
+        chosen.compat === 'incompatible' ? ' · ⚠ ' + t('lg_unit_mismatch') : ''));
       if (u.newRow) out.push(h('div', { class: 'lk-form lg-new-row' }, h('strong', null, t('lg_new_row_title')),
         takeoffRowForm(d.tender_id, 'lg-nr-', { description: label || '', unit: want }, async x => {
           rows.splice(0, rows.length, ...await api('GET', `tenders/${d.tender_id}/rows`));
@@ -1452,8 +1477,10 @@
     }
 
     // ---- the drawing: each included line's matches in its colour, its number on the first one ----
+    // a line's handles are its handles_sha: the same set whatever else the request holds, so a change of one line (a
+    // toggle, a metric) fetches that line again and no other; the indices also depend on its metric and nested
     async function indicesOf(q, r, g) {
-      const key = JSON.stringify(q) + '\n' + r.id + '\n' + r.handles_sha;
+      const key = r.handles_sha + '\n' + r.metric + '\n' + !!r.nested;
       if (handlesCache.has(key)) return handlesCache.get(key);
       const j = await call('handles', { ...q, row: r.id }, undefined, g);
       const idx = TV.measurementIndices(R, { tool: 'dxf_selection', metric: r.metric, nested: !!r.nested }, j.handles);
@@ -1461,9 +1488,17 @@
       handlesCache.set(key, idx);
       return idx;
     }
+    // one pass at a time: a newer table while a pass runs makes that pass stop at its next step and start again
+    let marksRunning = false, marksAgain = false;
     async function refreshMarks() {
-      const g = ++st.marksGen, sh = st.shown;
       el.setAttribute('data-marks', 'pending');   // test hook: 'done' once this table's matches are drawn
+      if (marksRunning) { marksAgain = true; st.marksGen++; return; }
+      marksRunning = true;
+      try { do { marksAgain = false; await marksPass(); } while (marksAgain && !st.dead); }
+      finally { marksRunning = false; }
+    }
+    async function marksPass() {
+      const g = ++st.marksGen, sh = st.shown;
       const list = visible().map((r, k) => ({ r, k })).filter(({ r }) => r.sample && uiOf(r).inc);
       const out = [];
       for (const { r, k } of list) {
@@ -1500,20 +1535,23 @@
     }
 
     // ---- the catalogue's search and minimum (debounced) ----
-    const later = () => { clearTimeout(debounce); debounce = setTimeout(() => { if (!st.dead && st.src === 'catalogue') run(); }, LG_DEBOUNCE); };
+    const later = () => {
+      clearTimeout(debounce); debouncing = true; saveState();
+      debounce = setTimeout(() => { debouncing = false; if (!st.dead && st.src === 'catalogue') run(); else saveState(); }, LG_DEBOUNCE);
+    };
     search.addEventListener('input', () => { st.filter = search.value; later(); });
     minQ.addEventListener('input', () => {
       const v = minQ.value.trim();
       if (!v) st.minQty = undefined;
       else if (/^(\d+\.?\d*|\.\d+)$/.test(v)) st.minQty = Number(v);
-      else { clearTimeout(debounce); return say(t('lg_bad_min'), 'err small'); }
+      else { clearTimeout(debounce); debouncing = true; saveState(); return say(t('lg_bad_min'), 'err small'); }
       later();
     });
 
     // ---- save: the lines included, each with its row, as previewed (expect) ----
     async function save() {
       const sh = st.shown;
-      if (!sh) return;
+      if (!sh || !current()) return;
       msg.replaceChildren();
       const list = visible(), items = [];
       for (const [k, r] of list.entries()) {
@@ -1530,7 +1568,7 @@
       let res;
       try { res = await call('apply', { ...sh.q, items }, g); }
       catch (e) {
-        saveBtn.disabled = false;
+        saveState();
         if (e.superseded || g !== st.gen) { if (!st.dead) msg.replaceChildren(h('p', { class: 'warn' }, t('lk_changed_save_again'))); return; }
         const j = e.body || {};
         // stale: the fresh preview, the same request
@@ -1546,7 +1584,7 @@
           e.status === 400 && /^unit mismatch/.test(j.error || '') ? h('p', { class: 'warn' }, t('lk_hint_width', { row: j.row_unit || '—', qty: j.qty_unit || '—' })) : null);
         return;
       }
-      saveBtn.disabled = false;
+      saveState();
       flash(t('saved'), 'ok');
       // saved: those lines are unticked and every choice goes (a second save would measure them again)
       for (const it of items) { const u = st.ui.get(it.rowKey); if (u) u.inc = false; }
@@ -1559,7 +1597,7 @@
 
     return {
       el, draw,
-      destroy() { st.dead = true; clearTimeout(debounce); endWait(); eng.setMarks([]); marks = []; },
+      destroy() { st.dead = true; clearTimeout(debounce); endWait(); window.removeEventListener('keydown', onKey); eng.setMarks([]); marks = []; },
     };
   }
 
