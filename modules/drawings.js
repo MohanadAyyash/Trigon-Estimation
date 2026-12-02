@@ -214,7 +214,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   // and its tx, so a test can change measurements inside that window. null (nothing runs) unless a test sets it.
   // hooks.beforeMeasureTx (same idea): runs between a layer/block measurement's summary read and its tx.
   // hooks.beforeAcceptTx (same idea): runs between a replacement accept's async comparison and its tx.
-  const hooks = { beforeUnitTx: null, beforeMeasureTx: null, beforeAcceptTx: null, beforeLegendJob: null };
+  // hooks.beforeLegendApplyTx (same idea): runs between a legend save's fresh search and its tx.
+  const hooks = { beforeUnitTx: null, beforeMeasureTx: null, beforeAcceptTx: null, beforeLegendJob: null, beforeLegendApplyTx: null };
   // R8: a tender with a drawing replacement waiting for accept or cancel is not submitted or approved (tenders.js)
   const hasPendingReplacement = tid => !!db.prepare('SELECT 1 FROM drawings WHERE tender_id=? AND pending=1 LIMIT 1').get(tid);
   // the Excel take-off report (tenders.js): the measurement list as GET /tenders/:id/measurements returns it, and the
@@ -349,8 +350,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   // a selection total: never changes a drawing's status (any failure is reported to the caller only)
   const runSelect = (sha, handles, metric, nested) => spawnWorker(SELECT_WORKER, { file: cacheFile(sha), handles, metric, nested: !!nested }, m => m,
     { timeout: 'the selection total timed out', bad: 'bad reply from the selection total', oom: 'the selection is too large to total', stopped: 'the selection total stopped unexpectedly' });
-  // a legend preview (batch 5) in the same worker, on the same cache: rows, matches and totals, or one row's handles
-  const runLegend = (sha, q, f, row) => spawnWorker(SELECT_WORKER, { file: cacheFile(sha), legend: q, f, row, maxHandles: MAX_HANDLES, textBudget: legendLimits.chars }, m => m,
+  // a legend preview (batch 5) in the same worker, on the same cache: rows, matches and totals, or one row's handles;
+  // apply (the row ids being saved): those rows' full selection totals as well (select-worker.js)
+  const runLegend = (sha, q, f, row, apply) => spawnWorker(SELECT_WORKER, { file: cacheFile(sha), legend: q, f, row, apply, maxHandles: MAX_HANDLES, textBudget: legendLimits.chars }, m => m,
     { timeout: 'the legend search timed out', bad: 'bad reply from the legend search', oom: 'the drawing is too large for the legend search', stopped: 'the legend search stopped unexpectedly' });
   // R12: a legend search reads the whole cache (seconds on a large drawing). Identical requests in flight (same file,
   // units and cleaned request) share one run; the last LEGEND_LRU results are kept (within LEGEND_CACHE_CHARS of handle
@@ -363,23 +365,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   let legendQueued = 0;
   const legendChars = r => r.rows.reduce((n, x) => n + (x.handles_text ? x.handles_text.length : 0), 0);
   // row: one row's handles only (a row whose handle text was left out of the reply); not cached
-  function legendResult(d, q, row) {
-    const key = d.sha256 + '\0' + d.units + '\0' + JSON.stringify(q) + (row === undefined ? '' : '\0#' + row);
-    if (legendResults.has(key)) { const v = legendResults.get(key); legendResults.delete(key); legendResults.set(key, v); legendStats.hits++; return Promise.resolve(v); }
-    if (legendInflight.has(key)) { legendStats.shared++; return legendInflight.get(key); }
+  // apply (a save, Task 4): the row ids being saved (with row: true, that one row). Always a fresh run of its own: never
+  // the result cache and never another request's run in flight; it still counts in the queue limit.
+  function legendResult(d, q, row, apply) {
+    const key = d.sha256 + '\0' + d.units + '\0' + JSON.stringify(q) + (row === undefined ? '' : '\0#' + row), fresh = apply !== undefined;
+    if (!fresh && legendResults.has(key)) { const v = legendResults.get(key); legendResults.delete(key); legendResults.set(key, v); legendStats.hits++; return Promise.resolve(v); }
+    if (!fresh && legendInflight.has(key)) { legendStats.shared++; return legendInflight.get(key); }
     if (legendQueued >= LEGEND_QUEUE) bad('busy, try again', 429);
     legendQueued++; legendStats.runs++;
     const p = (async () => {
       if (hooks.beforeLegendJob) await hooks.beforeLegendJob();
-      return cacheJob(d.sha256, () => runLegend(d.sha256, q, UNIT_TO_M[d.units], row), 'search the drawing');
+      return cacheJob(d.sha256, () => runLegend(d.sha256, q, UNIT_TO_M[d.units], row, apply), 'search the drawing');
     })().then(r => {
-      if (row !== undefined || legendChars(r) > legendLimits.chars) return r;
+      if (fresh || row !== undefined || legendChars(r) > legendLimits.chars) return r;
       legendResults.set(key, r);
       let chars = 0; for (const v of legendResults.values()) chars += legendChars(v);
       while (legendResults.size > 1 && (legendResults.size > LEGEND_LRU || chars > legendLimits.chars)) { const k = legendResults.keys().next().value; chars -= legendChars(legendResults.get(k)); legendResults.delete(k); }
       return r;
-    }).finally(() => { legendQueued--; legendInflight.delete(key); });
-    legendInflight.set(key, p);
+    }).finally(() => { legendQueued--; if (!fresh) legendInflight.delete(key); });
+    if (!fresh) legendInflight.set(key, p);
     return p;
   }
   async function writeGz(bytes, dest) {
@@ -1556,23 +1560,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   // normUom does not recognise may take a measurement with confirm_uom (uom_confirmed = 1), and then in one unit only.
   // extra: counts added to a selection's 409 bodies; overlaps: the overlap count when the caller already has it
   function checkRow(me, m, sha, tenderId, selfId, confirmUom, confirmOverlap, extra = {}, overlaps = null) {
+    const g = rowGates(m, tenderId, selfId);
+    let uomConfirmed = 0;
+    if (g.uom) {
+      if (!confirmUom) conflictBody({ error: 'unit mismatch', row_unit: g.row.unit, qty_unit: m.qty_unit, ...extra });
+      g.oneUnit();
+      uomConfirmed = 1;
+    }
+    // the same geometry already on this row: same file (sha256), tool, layer, block (top and nested both count the
+    // top inserts, so nested is not part of the key) and metric; and selections of the same geometry (overlapCount)
+    const over = overlaps === null ? overlapCount(m, sha, tenderId, selfId) : overlaps;
+    if (over && !confirmOverlap) conflictBody({ error: 'already measured on this row', ...extra });
+    return { row: g.row, uomConfirmed, overlaps: over };
+  }
+  // checkRow's row and unit rules without its confirmations (shared with a legend save, which lists every gate of every
+  // item): the row refusals (400) are thrown; uom = the row unit is not one normUom knows (confirm_uom needed), and then
+  // oneUnit() throws the 400 of a second unit on the row (checkRow calls it after the confirmation, as before)
+  function rowGates(m, tenderId, selfId) {
     const row = db.prepare('SELECT * FROM tender_rows WHERE id=?').get(m.row_id);
     if (!row || row.tender_id !== tenderId) bad('row not found in this tender');
     if (row.is_heading) bad('a heading row cannot take measurements');
     const ru = normUom(row.unit);
     if (ru === 'ls') bad('a lump-sum (LS) row cannot take measurements');
-    let uomConfirmed = 0;
-    if (ru === null) {
-      if (!confirmUom) conflictBody({ error: 'unit mismatch', row_unit: row.unit, qty_unit: m.qty_unit, ...extra });
+    if (ru !== null && ru !== m.qty_unit) failBody(400, { error: 'unit mismatch — add width/depth', row_unit: row.unit, qty_unit: m.qty_unit });
+    const oneUnit = () => {
       const other = db.prepare('SELECT DISTINCT qty_unit u FROM measurements WHERE row_id=? AND id<>?').all(m.row_id, selfId).map(x => x.u).filter(u => u !== m.qty_unit);
       if (other.length) failBody(400, { error: `the row already has measurements in ${other.join(', ')}: one unit per row`, row_unit: row.unit, qty_unit: m.qty_unit });
-      uomConfirmed = 1;
-    } else if (ru !== m.qty_unit) failBody(400, { error: 'unit mismatch — add width/depth', row_unit: row.unit, qty_unit: m.qty_unit });
-    // the same geometry already on this row: same file (sha256), tool, layer, block (top and nested both count the
-    // top inserts, so nested is not part of the key) and metric; and selections of the same geometry (overlapCount)
-    const over = overlaps === null ? overlapCount(m, sha, tenderId, selfId) : overlaps;
-    if (over && !confirmOverlap) conflictBody({ error: 'already measured on this row', ...extra });
-    return { row, uomConfirmed, overlaps: over };
+    };
+    return { row, uom: ru === null, oneUnit };
   }
   const recompute = rowId => rowId === null ? null : ctx.tenders.recomputeTakeoffQty(rowId);
 
@@ -1673,36 +1688,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     const sel = await totalSelection(d.sha256, m.handles, m.metric, m.nested);
     if (sel.unknown) bad('selection contains entities not in this drawing');
     if (!sel.used) bad('nothing in the selection can be measured as ' + m.metric);
-    const base = selectionBase(sel.base, m.metric, UNIT_TO_M[d.units]);
-    m.handles_count = sel.used; m.drawing_id = d.id;
-    // spec 6.4: a count is by block name; a count over several names (DOOR + WINDOW, or DOOR + its nested HINGE) is confirmed
-    const gates = selectionGates(sel), { counted, mixed } = gates;
-    m.sel = { handles: new Set(sel.used_handles), keys: new Set(sel.used_keys), layers: new Set(Object.keys(sel.by_layer)), pairs: new Set(counted.map(x => x.layer + '\0' + x.block)) };
-    const summary = JSON.stringify({ metric: m.metric, by_layer: sel.by_layer, skipped: sel.skipped, ...(m.metric === 'count' ? { nested: m.nested, blocks: sel.blocks } : {}) });
+    const sp = selectionPlan(d, m, sel), { base, gates } = sp, { mixed } = gates;
     const out = tx(() => {
       mustDraft(tenderRow(t.id));
       // the totals must still describe this drawing (units could change before the first measurement)
       const cur = drawingRow(d.id);
       if (!cur || cur.status !== 'ready' || cur.units !== d.units || cur.sha256 !== d.sha256) bad('the drawing changed: try again', 409);
       canMeasure(cur);
-      const overlapping = overlapCount(m, d.sha256, t.id, -1);
-      // exact copies within the selection, and copies of entities other selections on the row already measured
-      const duplicates = gates.duplicates + crossDuplicates(m, d.sha256, t.id, -1);
-      const counts = { dropped: sel.dropped, area_null: sel.area_null, approx: sel.approx, duplicates, overlapping };
+      const { overlapping, duplicates, counts } = selectionCounts(m, sp, d.sha256, t.id);
       // the batch 1 gates and bodies (the link form keys on them), with the selection's counts added
       const incomplete = gates.incomplete;
       if (incomplete && !m.confirm_incomplete) conflictBody({ error: 'layer quantity is incomplete', area_excluded: sel.area_null, approx: sel.approx, dropped: sel.dropped, ...counts });
       if (duplicates && !m.confirm_duplicate) conflictBody({ error: 'possible duplicates on this layer', ...counts });
       if (mixed && !m.confirm_mixed_blocks) conflictBody({ error: 'selection contains several blocks', blocks: mixed });
-      if (!finNum(base) || !(base > 0)) bad('nothing in the selection can be measured as ' + m.metric);
-      m.qty = dxfQty(base, m);
-      if (!Number.isFinite(m.qty) || m.qty > MAX_QTY) bad(`the quantity ${m.qty} is out of range: it must be at most ${MAX_QTY}`);
+      selectionQty(m, base);
       const ch = checkRow(me, m, d.sha256, t.id, -1, m.confirm_uom, m.confirm_overlap, counts, overlapping);
-      const id = Number(db.prepare(`INSERT INTO measurements(drawing_id,tender_id,row_id,tool,layer,block,metric,nested,width,depth,factor,label,color,qty,qty_unit,handles_count,uom_confirmed,incomplete,duplicate,mixed,base,selection_summary,created,created_by)
-        VALUES(?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(d.id, t.id, m.row_id, m.tool, m.metric, m.nested ? 1 : 0, m.width, m.depth, m.factor, m.label, m.color,
-        m.qty, m.qty_unit, sel.used, ch.uomConfirmed, incomplete ? 1 : 0, duplicates ? 1 : 0, mixed ? 1 : 0, base, summary, new Date().toISOString(), me.username).lastInsertRowid);
-      const insH = db.prepare('INSERT INTO measurement_handles(measurement_id, handle, geom_key) VALUES(?,?,?)');
-      for (let i = 0; i < sel.used_handles.length; i++) insH.run(id, sel.used_handles[i], sel.used_keys[i]);
+      const id = insertSelection(m, sp, d, t, me, ch.uomConfirmed, duplicates);
       const sum = summaryOf(m), short = { drawing_id: d.id, row_id: m.row_id, tool: m.tool, metric: m.metric };
       audit(me, 'measure', 'measurements', id, sum);
       if (ch.uomConfirmed) audit(me, 'measure_uom_confirmed', 'measurements', id, { ...sum, row_unit: ch.row.unit });
@@ -1714,6 +1715,41 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
         ...(m.metric === 'count' ? { nested: m.nested, mixed: !!mixed, blocks: sel.blocks } : {}) };
     });
     return reply(res, 200, out);
+  }
+  // The parts of a selection save shared by createSelection and a legend save (Task 4; never a copy):
+  // selectionPlan (before the tx): from the worker totals `sel` → base (m / m2 / nr), the gates, m.sel (what the overlap and
+  // duplicate checks compare) and the stored summary
+  function selectionPlan(d, m, sel) {
+    const base = selectionBase(sel.base, m.metric, UNIT_TO_M[d.units]);
+    m.handles_count = sel.used; m.drawing_id = d.id;
+    // spec 6.4: a count is by block name; a count over several names (DOOR + WINDOW, or DOOR + its nested HINGE) is confirmed
+    const gates = selectionGates(sel), { counted } = gates;
+    m.sel = { handles: new Set(sel.used_handles), keys: new Set(sel.used_keys), layers: new Set(Object.keys(sel.by_layer)), pairs: new Set(counted.map(x => x.layer + '\0' + x.block)) };
+    const summary = JSON.stringify({ metric: m.metric, by_layer: sel.by_layer, skipped: sel.skipped, ...(m.metric === 'count' ? { nested: m.nested, blocks: sel.blocks } : {}) });
+    return { sel, base, gates, summary };
+  }
+  // in the tx: overlaps with the row's stored measurements, duplicates (exact copies within the selection, copies of
+  // entities other selections on the row already measured, plus `more` from the caller) and the counts of the 409 bodies
+  function selectionCounts(m, sp, sha, tenderId, more = 0) {
+    const overlapping = overlapCount(m, sha, tenderId, -1);
+    const duplicates = sp.gates.duplicates + crossDuplicates(m, sha, tenderId, -1) + more;
+    return { overlapping, duplicates, counts: { dropped: sp.sel.dropped, area_null: sp.sel.area_null, approx: sp.sel.approx, duplicates, overlapping } };
+  }
+  // qty = base × (width ?? 1) × (depth ?? 1) × factor, refused when nothing is measurable or out of range
+  function selectionQty(m, base) {
+    if (!finNum(base) || !(base > 0)) bad('nothing in the selection can be measured as ' + m.metric);
+    m.qty = dxfQty(base, m);
+    if (!Number.isFinite(m.qty) || m.qty > MAX_QTY) bad(`the quantity ${m.qty} is out of range: it must be at most ${MAX_QTY}`);
+  }
+  // in the tx, after every gate: the measurement row and its handles (with geomKeys); returns its id
+  function insertSelection(m, sp, d, t, me, uomConfirmed, duplicates) {
+    const { sel, base, gates, summary } = sp;
+    const id = Number(db.prepare(`INSERT INTO measurements(drawing_id,tender_id,row_id,tool,layer,block,metric,nested,width,depth,factor,label,color,qty,qty_unit,handles_count,uom_confirmed,incomplete,duplicate,mixed,base,selection_summary,created,created_by)
+      VALUES(?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(d.id, t.id, m.row_id, m.tool, m.metric, m.nested ? 1 : 0, m.width, m.depth, m.factor, m.label, m.color,
+      m.qty, m.qty_unit, sel.used, uomConfirmed, gates.incomplete ? 1 : 0, duplicates ? 1 : 0, gates.mixed ? 1 : 0, base, summary, new Date().toISOString(), me.username).lastInsertRowid);
+    const insH = db.prepare('INSERT INTO measurement_handles(measurement_id, handle, geom_key) VALUES(?,?,?)');
+    for (let i = 0; i < sel.used_handles.length; i++) insH.run(id, sel.used_handles[i], sel.used_keys[i]);
+    return id;
   }
 
   // ---- quantities by legend (batch 5): a read-only preview, every role -------------------------------------------
