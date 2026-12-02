@@ -495,6 +495,10 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
     const fl5 = flatOf(dxf(sec('ENTITIES', [...line('K', 'KERB', 0, 0, 5, 0), [0, 'MLINE'], [5, 'ML'], [8, 'KERB']])));
     const r5 = L.preview(fl5, L.cleanRequest({ source: 'sample', handle: 'K' })).rows[0];
     assert.deepStrictEqual([r5.handles, r5.qty, r5.sel.dropped], [['K', 'ML'], 5, 1]);
+    // with excluded boxes, a top-level placeholder without a position (no bbox) is left out of a box / sample row
+    const r5x = L.preview(fl5, L.cleanRequest({ source: 'sample', handle: 'K', exclude: [[100, 100, 200, 200]] })).rows[0];
+    assert.deepStrictEqual([r5x.handles, r5x.sel.dropped], [['K'], 0]);
+    assert.deepStrictEqual(L.preview(fl5, L.cleanRequest({ source: 'catalogue', exclude: [[100, 100, 200, 200]] })).rows[0].handles, ['K', 'ML'], 'the catalogue keeps it');
   }
 
   // (c) catalogue: bound-xref labels, sorted by metric then quantity, text-only layers hidden, nested-only blocks nested
@@ -523,6 +527,80 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
     assert.deepStrictEqual([lkd.qty, lkd.cross, lkr.cross], [kd.qty + kr.qty, { count: 2, rows: [kr.id] }, { count: 2, rows: [kd.id] }]);
     assert.ok(lo.rows.filter(r => r !== lkd && r !== lkr).every(r => r.cross.count === 0));
     assert.strictEqual(lc.rows.find(r => r.label === 'LP').qty, E.lp + 1 + E.title.lp, 'the catalogue has no legend box');
+  }
+  // ---- fix round 1 (R11, R12, review minors) ----
+  {
+    const { dxf, sec, tables, layer, lwp, rect, text, hatch, insert, block, line } = FX;
+    const one = (q, fl) => L.preview(fl, L.cleanRequest(q)).rows;
+    // R11(a): a row on layer "0" is named after the one top-level block its entities sit in; several blocks or a
+    // top-level entity → "0" (catalogue and sample pick alike; ids unchanged)
+    const z = flatOf(dxf([...tables([layer('0'), layer('ARCH')]), ...sec('BLOCKS', [...block('P$0$WALLS', line('l', '0', 0, 0, 4, 0)),
+      ...block('A', lwp('a', rect(0, 0, 1, 1), true, '0')), ...block('B', lwp('b', rect(0, 0, 2, 1), true, '0'))]),
+      ...sec('ENTITIES', [...insert('W1', 'P$0$WALLS', '0', 0, 0), ...insert('IA', 'A', '0', 20, 0), ...insert('IB', 'B', '0', 30, 0),
+        ...hatch('H0', '0', 'ANSI31', rect(50, 0, 3, 3)), ...line('LA', 'ARCH', 0, 50, 1, 50)])]));
+    const zc = L.catalogue(z), lab = t => zc.rows.filter(r => r.sample.kind === t).map(r => r.label);
+    assert.deepStrictEqual([lab('line'), lab('closed'), lab('hatch')], [['WALLS', 'ARCH'], ['0'], ['0']], 'one block → its label; A and B → "0"; a top-level hatch on 0 → "0"');
+    assert.deepStrictEqual(L.catalogue(flatOf(dxf([...sec('BLOCKS', block('P$0$WALLS', line('l', '0', 0, 0, 4, 0))), ...sec('ENTITIES', [...insert('W1', 'P$0$WALLS', '0', 0, 0), ...insert('W3', 'P$0$WALLS', '0', 9, 0)])])))
+      .rows.find(r => r.sample.kind === 'line').label, 'WALLS', 'two inserts of one block');
+    const zid = zc.rows.find(r => r.sample.kind === 'closed').id;
+    assert.strictEqual(zid, 'c' + L.hashId('C\0' + '0\0CONTINUOUS\0aci:7'), 'the id is still the signature hash');
+    assert.deepStrictEqual(one({ source: 'sample', handle: 'IA/a' }, z).map(r => [r.label, r.name]), [['0', '0']], 'A and B both match: "0"');
+    assert.deepStrictEqual(one({ source: 'sample', handle: 'IA/a', exclude: [[25, -5, 40, 5]] }, z).map(r => r.label), ['A'], 'only A left');
+    assert.deepStrictEqual(one({ source: 'sample', handle: 'H0' }, z).map(r => r.label), ['0'], 'a top-level entity on 0');
+    // R11(b): the catalogue name filter (label, full layer, pattern, block; case and Arabic forms ignored) and minQty
+    const cf = flatOf(FX.catalogueDxf());
+    const cq = b => L.preview(cf, L.cleanRequest({ source: 'catalogue', ...b }));
+    assert.deepStrictEqual(cq({ filter: 'paving' }).rows.map(r => r.label), ['PAVING TYPE 02', 'PAVING TYPE 01']);
+    assert.deepStrictEqual([cq({ filter: 'paving' }).filtered, cq({ filter: 'paving' }).hidden], [3, 0], 'filtered apart from hidden');
+    assert.deepStrictEqual(cq({ filter: 'hbone' }).rows.map(r => r.label), ['PAVING TYPE 02'], 'pattern');
+    assert.deepStrictEqual(cq({ filter: 'TREE' }).rows.map(r => r.label), ['TREE'], 'block');
+    assert.deepStrictEqual(cq({ filter: 'x$0$y$0$kerb' }).rows.map(r => r.label), ['KERB'], 'full layer name');
+    assert.deepStrictEqual(cq({ filter: 'paving', minQty: 200 }).rows.map(r => r.label), ['PAVING TYPE 02']);
+    assert.deepStrictEqual(L.catalogue(z, { filter: 'walls' }).rows.map(r => [r.label, r.name, r.metric]), [['WALLS', '0', 'open_length'], ['WALLS', 'P$0$WALLS', 'count']], 'the label after R11(a)');
+    assert.strictEqual(L.normFind('  أَسفلـت  طريق مُنحنى  ⌀200 Ø '), L.normFind('اسفلت طريق منحني ∅200 ø'));
+    assert.strictEqual(L.normFind('بلاطة'), L.normFind('بلاطه')); assert.strictEqual(L.normFind('إنارة'), 'اناره');
+    const ar = flatOf(dxf([...tables([layer('X$0$بلاطة أرصفة')]), ...sec('ENTITIES', hatch('AR', 'X$0$بلاطة أرصفة', 'AR-HBONE', rect(0, 0, 2, 2)))]));
+    assert.deepStrictEqual(L.preview(ar, L.cleanRequest({ source: 'catalogue', filter: 'بلاطه ارصفة' })).rows.map(r => r.label), ['بلاطة أرصفة'], 'Arabic forms');
+    for (const [b, msg] of [[{ source: 'box', rect: [0, 0, 1, 1], filter: 'x' }, /belong to the catalogue/], [{ source: 'catalogue', filter: 'x'.repeat(101) }, /filter/],
+      [{ source: 'catalogue', filter: 3 }, /filter/], [{ source: 'catalogue', minQty: -1 }, /minQty/], [{ source: 'catalogue', minQty: Infinity }, /minQty/], [{ source: 'sample', handle: 'H0', minQty: 1 }, /catalogue/]])
+      assert.throws(() => L.cleanRequest(b), e => e.legend && msg.test(e.message), JSON.stringify(b));
+    assert.strictEqual(L.cleanRequest({ source: 'catalogue', filter: 'k', minQty: 2, row: 'c1' }, { withRow: true }).row, 'c1', 'accepted with the handles body');
+    // R11(c): the row cap applies after the filter
+    const many = flatOf(dxf(sec('ENTITIES', Array.from({ length: 250 }, (_, i) => line('M' + i, (i % 50 ? 'L' : 'KEEP') + i, 0, i, 1 + i, i)).flat())));
+    const all = L.catalogue(many), kept = L.catalogue(many, { filter: 'keep' });
+    assert.deepStrictEqual([all.rows.length, all.truncated, all.filtered], [200, 50, 0]);
+    assert.deepStrictEqual([kept.rows.length, kept.truncated, kept.filtered], [5, 0, 245]);
+    // R12: legend / exclude boxes in drawing units up to 1e13 (a georeferenced legend at Y ≈ 2.7e9); beyond → refused
+    const Y = 2.7e9, geo = flatOf(dxf([...tables([layer('KERB')]), ...sec('ENTITIES', [...line('GL', 'KERB', 500000, Y + 1, 500010, Y + 1), ...text('GT', 'KERB', 500020, Y, 'KERB'),
+      ...line('GK', 'KERB', 0, 0, 7, 0)])]));
+    const gr = L.preview(geo, L.cleanRequest({ source: 'box', rect: [499990, Y - 10, 500100, Y + 10] })).rows;
+    assert.deepStrictEqual(gr.map(r => [r.text, r.sample.handle, r.qty]), [['KERB', 'GL', 7]]);
+    for (const r of [[0, 0, 1e14, 1], [0, 0, NaN, 1], [0, 0, 0, 1], [0, 0, 1]]) assert.throws(() => L.cleanRequest({ source: 'box', rect: r }), /rect must be/);
+    assert.throws(() => L.cleanRequest({ source: 'catalogue', exclude: [[0, 0, 2e13, 1]] }), /exclude must be/);
+    // more texts (or samples) than rows in a box: refused before pairing
+    const crowd = flatOf(dxf(sec('ENTITIES', Array.from({ length: 201 }, (_, i) => text('X' + i, 'T', 0, i * 5, 'T' + i)).flat())));
+    assert.throws(() => L.legendRows(crowd, [-1, -1, 10, 1010]), /201 texts and 0 elements \(at most 200 rows\)/);
+    // a signature override in lower case matches (linetype and pattern are upper case in the cache)
+    assert.strictEqual(pv({ source: 'box', rect: FX.LEGEND_RECT, exclude: [FX.TITLE_RECT], overrides: { b4: { signature: { layer: 'kerb', linetype: 'dashed', color: 'aci:7' } } } })
+      .rows.find(r => r.id === 'b4').qty, E.kerb);
+    assert.deepStrictEqual(L.cleanSignature('hatch', { pattern: 'ar-conc' }), { type: 'hatch', pattern: 'AR-CONC' });
+    // the default closed metric looks at the open shapes outside the excluded boxes only
+    const ol = flatOf(dxf(sec('ENTITIES', [...lwp('SQ', rect(0, 0, 2, 2), true, 'P'), ...line('OL', 'P', 100, 100, 101, 100)])));
+    assert.strictEqual(one({ source: 'sample', handle: 'SQ' }, ol)[0].metric, 'closed_perimeter');
+    assert.strictEqual(one({ source: 'sample', handle: 'SQ', exclude: [[90, 90, 110, 110]] }, ol)[0].metric, 'area');
+    assert.deepStrictEqual(L.catalogue(ol, { exclude: [[90, 90, 110, 110]] }).rows.map(r => r.metric), ['area']);
+    // nested turned on by the default rule is marked nested_auto; an explicit nested is not
+    const ct = L.preview(cf, L.cleanRequest({ source: 'catalogue' })).rows.find(r => r.label === 'TREE');
+    assert.deepStrictEqual([ct.nested, ct.nested_auto], [true, true]);
+    assert.deepStrictEqual(one({ source: 'sample', handle: 'XR/t1' }, cf).map(r => [r.nested, r.nested_auto]), [[true, true]]);
+    const lpn = pv({ source: 'box', rect: FX.LEGEND_RECT, overrides: { b2: { nested: true } } }).rows.find(r => r.id === 'b2');
+    assert.deepStrictEqual([lpn.nested, lpn.nested_auto], [true, undefined]);
+    assert.strictEqual(pv({ source: 'box', rect: FX.LEGEND_RECT }).rows.find(r => r.id === 'b2').nested_auto, undefined);
+    // R12: an anonymous / dynamic block (*U…) row is flagged, not resolved
+    const an = flatOf(dxf([...sec('BLOCKS', block('*U12', [])), ...sec('ENTITIES', [...insert('AU', '*U12', 'A', 0, 0), ...insert('AV', '*U12', 'A', 5, 0)])]));
+    assert.deepStrictEqual(one({ source: 'sample', handle: 'AU' }, an).map(r => [r.qty, r.anonymous_block]), [[2, true]]);
+    assert.strictEqual(L.preview(an, L.cleanRequest({ source: 'catalogue' })).rows[0].anonymous_block, true);
+    assert.strictEqual(pv({ source: 'sample', handle: 'P1' }).rows[0].anonymous_block, undefined);
   }
 }
 
