@@ -235,6 +235,7 @@ const I18N = {
     wc_unsupported_hatch_edge: 'Hatches with spline edges: not measured', wc_paper_space: 'Paper-space entities skipped (only model space is measured)',
     wc_xref: 'External references (xref) not included', wc_nonplanar: 'Shapes drawn on a tilted plane (not the plan view): not measured', wc_missing_block: 'Inserts of a block that is not defined',
     wc_z_ignored: 'Height (Z) differences ignored: measured in plan', wc_degenerate_arc: 'Arcs with a zero sweep angle: not measured', wc_possible_duplicate: 'Possible duplicate copies',
+    wc_bad_color: 'Colour values that could not be read: the layer colour is used (quantities are not affected)',
     // Excel take-off report (batch 4 Task 5)
     export_takeoff_xlsx: 'Take-off report (xlsx)', export_takeoff_title: 'Measurements, rows and drawings, with the formula of each quantity',
     rp_sheet_measurements: 'Measurements', rp_sheet_rows: 'Rows', rp_sheet_drawings: 'Drawings', rp_title: 'Take-off report', rp_tender: 'Tender', rp_ref: 'Ref',
@@ -471,6 +472,7 @@ const I18N = {
     wc_unsupported_hatch_edge: 'تهشير بحواف منحنية (spline): لم يُقَس', wc_paper_space: 'عناصر فضاء الورق تم تجاهلها (يُقاس فضاء النموذج فقط)',
     wc_xref: 'المراجع الخارجية (xref) غير مضمّنة', wc_nonplanar: 'أشكال مرسومة على مستوى مائل (ليس المسقط الأفقي): لم تُقَس', wc_missing_block: 'إدراجات لبلوك غير معرّف',
     wc_z_ignored: 'فروق الارتفاع (Z) تم تجاهلها: القياس في المسقط', wc_degenerate_arc: 'أقواس بزاوية صفرية: لم تُقَس', wc_possible_duplicate: 'نسخ مكررة محتملة',
+    wc_bad_color: 'قيم ألوان تعذّرت قراءتها: استُخدم لون الطبقة (لا تتأثر الكميات)',
     // تقرير الكميات (Excel) (الدفعة 4، المهمة 5)
     export_takeoff_xlsx: 'تقرير الكميات (xlsx)', export_takeoff_title: 'القياسات والبنود والمخططات، مع معادلة كل كمية',
     rp_sheet_measurements: 'القياسات', rp_sheet_rows: 'البنود', rp_sheet_drawings: 'المخططات', rp_title: 'تقرير الكميات', rp_tender: 'المناقصة', rp_ref: 'المرجع',

@@ -29,6 +29,14 @@ assert.deepStrictEqual(Object.keys(I18N.ar).sort(), Object.keys(I18N.en).sort(),
 assert.ok(I18N.ar.tv_confirm_mixed.includes('عُدّ') && !I18N.ar.tv_confirm_mixed.includes('اعدّ'), 'AR tv_confirm_mixed: ' + I18N.ar.tv_confirm_mixed);
 assert.ok(I18N.en.lk_hint_nested.includes('Include nested inserts') && I18N.ar.lk_hint_nested.includes(I18N.ar.lk_nested), 'the nested hint names the box');
 assert.ok(!/innerHTML\s*=(?!\s*'')/.test(app), 'no innerHTML assignments with content (BOQ text is untrusted)');
+// every warning code the DXF parser can give has a label in plain words (warnLabel), in both languages
+{
+  const src = ['parse.js', 'geometry.js', 'summary.js'].map(f => fs.readFileSync(path.join(__dirname, 'lib', 'dxf', f), 'utf8')).join('\n');
+  const codes = [...new Set([...src.matchAll(/(?:warn\(|code: |bad: )'([a-z_]+)'/g)].map(m => m[1]))];
+  const wl = app.match(/const warnLabel = c => \(\{([\s\S]*?)\}\)\[c\]/);
+  assert.ok(wl && codes.length >= 14, 'warnLabel and the parser warning codes found: ' + codes);
+  for (const c of codes) assert.ok(new RegExp('\\b' + c + ": t\\('wc_" + c + "'\\)").test(wl[1]), 'warnLabel has a label for ' + c);
+}
 
 const { server, db } = require('./server.js');
 const SNAP = {

@@ -236,7 +236,7 @@ near(ee.area, 2 * Math.PI);
 // an edge loop that does not close is excluded with a warning, never measured
 const gapDoc = parseDxf(dxf(ents(hatch('HG', [[[92, 1], [93, 2], [72, 1], [10, 0], [20, 0], [11, 1], [21, 0], [72, 1], [10, 5], [20, 5], [11, 0], [21, 1], [97, 0]]]))));
 const dropOf = (h, layer, type) => ({ handle: h, layer, type, kind: 'dropped', length: 0, area: null, block: null, depth: 0, count: 1, approx: false, bbox: null, geomKey: null,
-  color: 'aci:7', linetype: 'CONTINUOUS', pattern: type === 'HATCH' ? 'SOLID' : null, text: null });
+  color: 'aci:7', linetype: 'CONTINUOUS', pattern: type === 'HATCH' ? 'SOLID' : null, text: null, ...(type === 'HATCH' ? { gradient: false } : {}) });
 assert.deepStrictEqual(flatten(gapDoc), [dropOf('HG', 'H', 'HATCH')]);
 assert.ok(gapDoc.warnings.some(w => w.code === 'hatch_open_loop' && w.detail === 'HG'));
 
@@ -553,7 +553,7 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
   // recorded with parser v6 (before colour, linetype, pattern and text were kept): the same geomKeys, quantities and display file
   assert.strictEqual(digest(flats.map(pick)), 'f05b7ea7ea0477d0', 'geomKeys and every quantity identical to parser v6');
   assert.strictEqual(digest(Buffer.concat(renders)), '04e732cdaed43905', 'display file byte for byte identical to parser v6');
-  assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 7);
+  assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 8);
 
   // layer table: linetype (code 6, uppercase, default CONTINUOUS) and true colour (code 420)
   const cd = parseDxf(dxf(colourDoc));
@@ -610,6 +610,46 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
   assert.strictEqual(digest(pick(bad)), '4ccd54ebddd9ef4e', 'quantities and geomKeys as parser v6');
   const badT = layerTable(bad, badDoc.layers, 'm');
   near(byL(badT, 'RED').open_length, 5 + 1 + 2 + 2); near(byL(badT, 'RED').area, 100);
+  // a valid 420 decides the colour: a bad 62 beside it is not used, so it is not warned about; a bad 420 decides (BYLAYER)
+  {
+    const d = parseDxf(dxf([...tables([lay5('RED', 1)]), ...ents([...line('V1', 'RED', 0, 0, 1, 0, [[62, 'junk'], [420, 0x00ff00]]),
+      ...line('V2', 'RED', 0, 0, 1, 0, [[420, 0x0000ff], [62, '']]), ...line('V3', 'RED', 0, 0, 1, 0, [[62, 'junk'], [420, 'x']])])]));
+    const f = flatten(d);
+    assert.deepStrictEqual(f.map(e => [e.handle, e.color]), [['V1', 'rgb:00FF00'], ['V2', 'rgb:0000FF'], ['V3', 'aci:1']]);
+    assert.deepStrictEqual(d.warnings.filter(w => w.code === 'bad_color'), [{ code: 'bad_color', detail: 'V3' }], 'only the value that decides the colour is warned about');
+  }
+  // an entity whose layer name differs in case from the layer table entry takes that layer's colour and linetype
+  {
+    const f = fl([...tables([lay5('Kerb Line', 3, 'DASHED')]), ...ents([...line('K1', 'KERB LINE', 0, 0, 1, 0), ...line('K2', 'kerb line', 0, 0, 1, 0, [[62, 256], [6, 'ByLayer']])])]);
+    assert.deepStrictEqual(f.map(e => [e.handle, e.layer, e.color, e.linetype]), [['K1', 'KERB LINE', 'aci:3', 'DASHED'], ['K2', 'kerb line', 'aci:3', 'DASHED']]);
+  }
+  // R10: a SOLID hatch that is a gradient (450 = 1) is told apart from a plain solid fill; only hatches carry `gradient`
+  {
+    const f = fl(ents([...hatch('G1', [hpoly(sq(0, 0, 1))]), [450, 1], [451, 0], [452, 0], [453, 2], ...hatch('G0', [hpoly(sq(0, 0, 1))]), [450, 0],
+      ...hatch('G2', [hpoly(sq(0, 0, 1))]), ...line('GL', '0', 0, 0, 1, 0)]));
+    assert.deepStrictEqual(f.map(e => [e.handle, e.pattern, e.gradient]), [['G1', 'SOLID', true], ['G0', 'SOLID', false], ['G2', 'SOLID', false], ['GL', null, undefined]]);
+  }
+  // text box (tbox): where the text sits, for pairing legend texts with their samples. TEXT: height 40, alignment 72/73 at
+  // the point 11 (else 10), width only when aligned/fit (between 10 and 11); MTEXT: attachment 71, width 42, height 43
+  // (else 40), direction 11/21 or 50 (radians). Through block transforms; never a quantity.
+  {
+    const tb = (codes, pre = [], ins = null) => {
+      const list = [[0, codes[0]], [5, 'T'], [8, 'TX'], ...codes.slice(1)];
+      const f = ins ? fl([...sec('BLOCKS', block('TB', list)), ...ents(insert('I', 'TB', 'TX', ins))]) : fl(ents(list));
+      return f.find(e => e.kind === 'text').tbox.map(v => Math.round(v * 1e9) / 1e9);
+    };
+    assert.deepStrictEqual(tb(['TEXT', [10, 10], [20, 20], [40, 2.5], [1, 'A']]), [10, 20, 10, 22.5], 'baseline left: up from the point');
+    assert.deepStrictEqual(tb(['TEXT', [10, 0], [20, 0], [40, 2], [1, 'A'], [72, 2], [11, 50], [21, 5], [73, 2]]), [50, 4, 50, 6], 'right, middle: at the point 11');
+    assert.deepStrictEqual(tb(['TEXT', [10, 0], [20, 0], [40, 2], [1, 'A'], [72, 3], [11, 8], [21, 0]]), [0, 0, 8, 2], 'aligned: between 10 and 11');
+    assert.deepStrictEqual(tb(['TEXT', [10, 0], [20, 0], [40, 2], [1, 'A'], [50, 90]]), [-2, 0, 0, 0], 'rotated 90°');
+    assert.deepStrictEqual(tb(['MTEXT', [10, 0], [20, 0], [40, 1], [71, 5], [42, 10], [43, 4], [1, 'A']]), [-5, -2, 5, 2], 'middle centre');
+    assert.deepStrictEqual(tb(['MTEXT', [10, 3], [20, 4], [40, 2], [1, 'A']]), [3, 2, 3, 4], 'default top left, no width');
+    assert.deepStrictEqual(tb(['MTEXT', [10, 0], [20, 0], [40, 1], [71, 9], [42, 6], [43, 1], [1, 'A']]), [-6, 0, 0, 1], 'bottom right');
+    assert.deepStrictEqual(tb(['TEXT', [10, 1], [20, 1], [40, 1], [1, 'A']], [], [[10, 100], [20, 0], [41, 2], [42, 2]]), [102, 2, 102, 4], 'through a block scaled ×2');
+    assert.deepStrictEqual(tb(['TEXT', [10, 0], [20, 0], [40, 'x'], [1, 'A']]), [0, 0, 0, 0], 'a bad height is a hint only: 0, never a refused file');
+  }
+  // MTEXT ^I (tab) and ^J (line feed) are whitespace
+  assert.strictEqual(fl(ents([[0, 'MTEXT'], [5, 'TT'], [8, 'TX'], [10, 0], [20, 0], [1, 'KERB^ITYPE^JA']]))[0].text, 'KERB TYPE A');
 
   // text: MTEXT codes stripped, whitespace collapsed, at most 200 characters; TEXT keeps its backslashes
   const txt = (type, codes) => fl(ents([[0, type], [5, 'TT'], [8, 'TX'], [10, 0], [20, 0], [40, 1], ...codes]))[0].text;
@@ -753,7 +793,7 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     const m = render([...sec('BLOCKS', block('B0', [])), ...ents([...insert('I0', 'B0', 'MH'), [0, 'MTEXT'], [5, 'T'], [8, 'MH'], [10, 3], [20, 4], [1, 'NOTE']])]).r;
     assert.deepStrictEqual([m.V(0), m.V(1)], [[1], [1]]);
     // a stored display file of format 2 is rebuilt: the parser version (and with it the display file's ETag) moved on
-    assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 7);
+    assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 8);
     assert.deepStrictEqual(r.X(0), [[0, 0], [10, 0], [10, 10], [0, 10]], 'the exact coordinates of the vertices');
     // fix round 1 (R7): a long georeferenced entity keeps its exact vertices in vx
     const X0 = 500000000.1234, Y0 = 2700000000.5678, X1 = X0 + 100000.3, Y1 = Y0 + 50000.7;
@@ -1023,8 +1063,9 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     const c7 = await run(path.join(dir, 'c7.dxf'));
     assert.strictEqual(c7.ok, true);
     const cache7 = JSON.parse(require('zlib').gunzipSync(Buffer.from(c7.cache)).toString('utf8'));
-    assert.strictEqual(cache7.version, 7);
+    assert.strictEqual(cache7.version, 8);
     assert.deepStrictEqual(cache7.flat.map(e => [e.handle, e.color, e.linetype, e.pattern, e.text]), [['A1', 'aci:3', 'DASHED', null, null], ['T1', 'aci:3', 'CONTINUOUS', null, 'KERB TYPE A']]);
+    assert.deepStrictEqual(cache7.flat.map(e => [e.gradient, e.tbox]), [[undefined, undefined], [undefined, [0, 0, 0, 0]]], 'v8: tbox on texts (gradient on hatches)');
     assert.deepStrictEqual(cache7.layers.find(l => l.name === 'KERB'), { name: 'KERB', color: 3, off: false, frozen: false, linetype: 'CONTINUOUS', rgb: null });
     const rh = Buffer.from(require('zlib').gunzipSync(Buffer.from(c7.render))), rhl = rh.readUInt32LE(0);
     assert.ok(!/aci:|DASHED|KERB TYPE/.test(rh.subarray(4, 4 + rhl).toString('utf8')), 'nothing new in the display file header');

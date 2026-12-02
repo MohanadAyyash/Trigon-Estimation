@@ -516,7 +516,7 @@
   const warnLabel = c => ({ unsupported_polyline: t('wc_unsupported_polyline'), self_intersecting: t('wc_self_intersecting'), hatch_open_loop: t('wc_hatch_open_loop'),
     hatch_no_boundary: t('wc_hatch_no_boundary'), hatch_loops_overlap: t('wc_hatch_loops_overlap'),
     unsupported_hatch_edge: t('wc_unsupported_hatch_edge'), paper_space: t('wc_paper_space'), xref: t('wc_xref'), nonplanar: t('wc_nonplanar'),
-    missing_block: t('wc_missing_block'), z_ignored: t('wc_z_ignored'), degenerate_arc: t('wc_degenerate_arc'), possible_duplicate: t('wc_possible_duplicate') })[c] || c;
+    missing_block: t('wc_missing_block'), z_ignored: t('wc_z_ignored'), degenerate_arc: t('wc_degenerate_arc'), possible_duplicate: t('wc_possible_duplicate'), bad_color: t('wc_bad_color') })[c] || c;
   const rowText = r => [r.no, r.description].filter(Boolean).join(' — ') || '#' + r.id;
   const rowOpts = rows => [['', t('lk_choose_row')], ...rows.filter(r => !r.is_heading).map(r => [String(r.id), rowText(r) + ' (' + (r.unit || '—') + ') · ' + (r.source === 'takeoff' ? t('src_takeoff') : t('src_import'))])];
 
