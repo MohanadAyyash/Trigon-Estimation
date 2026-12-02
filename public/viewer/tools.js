@@ -8,6 +8,7 @@
 //   tools.drawSavedAt(ctx, toScreen, more) -> [{ id, no, colour }]: the saved measurements and calibrations alone (the
 //     screen's own drawing, no shape being drawn) through another projection, e.g. an offscreen export view (batch 4 Task 6);
 //     more: further saved entries after overlay().saved (an export's layer / block / selection measurements)
+//   TVTools.drawBadge(ctx, screenPoint, no, colour, placed): one number badge (the legend rows' numbers on the DXF viewer)
 //   TVTools.PALETTE: the colours of saved measurements without their own (entry k: PALETTE[k % length])
 //   TVTools.calibrationFor(cals, p): the calibration a point uses, as the server's lib/takeoff/calib.js calibrationFor
 //   TVTools.pathWarnings(pts, closed): [{ code: 'back' | 'sharp', at }] (R15: a path that doubles back on itself; a very
@@ -53,6 +54,26 @@ function pathWarnings(pts, closed) {
     else if (Math.atan2(Math.abs(cross), -dot) * 180 / Math.PI < SHARP_DEG) out.push({ code: 'sharp', at: i + 1 });   // angle between the two edges at b
   }
   return out;
+}
+
+// a number badge at screen point s (CSS px; null: none), white on colour, up and before it; placed: the badges already
+// drawn in this pass ([{ x, y, r }]): it moves sideways until clear (see badge in create) -> its centre { x, y, r }
+function drawBadge(ctx, s, no, colour, placed) {
+  if (!s) return null;
+  const text = String(no);
+  ctx.font = 'bold 11px "Segoe UI", Tahoma, Arial, sans-serif';
+  const r = Math.max(8, ctx.measureText(text).width / 2 + 4), cy = s[1] - r - 3;
+  const x0 = s[0] - r - 3, d = 2 * r + 2, hit = x => placed.some(b => Math.hypot(b.x - x, b.y - cy) < b.r + r + 2);
+  let cx = x0;
+  for (let n = 1; n < 1000 && hit(cx); n++) cx = x0 - n * d >= r ? x0 - n * d : cx + d;
+  placed.push({ x: cx, y: cy, r });
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 2 * Math.PI);
+  ctx.fillStyle = colour; ctx.fill();
+  ctx.lineWidth = 1.5; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+  ctx.fillStyle = '#ffffff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, cx, cy + 0.5);
+  ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
+  return { x: cx, y: cy, r };
 }
 
 const TWO = { line: 1, calibrate: 1, verify: 1, rect: 1, region: 1 };
@@ -177,24 +198,7 @@ function create(o) {
   // already drawn in this pass ([{ x, y, r }], CSS px): a badge that would touch one moves sideways by its width until clear,
   // so badges sharing a point form a row: to the left while it stays inside the frame (x ≥ r), then to the right -> its
   // centre { x, y, r }
-  function badge(ctx, p, no, colour, placed) {
-    const s = S(p);
-    if (!s) return null;
-    const text = String(no);
-    ctx.font = 'bold 11px "Segoe UI", Tahoma, Arial, sans-serif';
-    const r = Math.max(8, ctx.measureText(text).width / 2 + 4), cy = s[1] - r - 3;
-    const x0 = s[0] - r - 3, d = 2 * r + 2, hit = x => placed.some(b => Math.hypot(b.x - x, b.y - cy) < b.r + r + 2);
-    let cx = x0;
-    for (let n = 1; n < 1000 && hit(cx); n++) cx = x0 - n * d >= r ? x0 - n * d : cx + d;
-    placed.push({ x: cx, y: cy, r });
-    ctx.beginPath(); ctx.arc(cx, cy, r, 0, 2 * Math.PI);
-    ctx.fillStyle = colour; ctx.fill();
-    ctx.lineWidth = 1.5; ctx.strokeStyle = '#ffffff'; ctx.stroke();
-    ctx.fillStyle = '#ffffff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(text, cx, cy + 0.5);
-    ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
-    return { x: cx, y: cy, r };
-  }
+  const badge = (ctx, p, no, colour, placed) => drawBadge(ctx, S(p), no, colour, placed);
   const first = g => g.tool === 'rect' ? g.p1 : g.tool === 'area' ? g.outer[0] : g.pts[0];
   // the saved measurements (with their number badges) and the calibrations: on the screen and in an export alike
   // Order: filled shapes (area, rect) first, then lines and counts over them (a kerb on a paving edge stays visible), then
@@ -302,6 +306,6 @@ function create(o) {
   return api;
 }
 
-const TVTools = { create, calibrationFor, pathWarnings, PALETTE };
+const TVTools = { create, calibrationFor, pathWarnings, drawBadge, PALETTE };
 if (typeof module !== 'undefined' && module.exports) module.exports = TVTools; else window.TVTools = TVTools;
 })();

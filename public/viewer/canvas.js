@@ -22,6 +22,10 @@
 // k device px per CSS px (the layers as shown; no previous version, selection or hover), then extra = [{ idx, colour, fill }]
 // over it: each saved layer / block / selection measurement's entities (TV.measurementIndices) stroked in its colour, closed
 // shapes filled at 15 % when fill (an area). toScreen(p) is a world point's CSS px in that frame.
+// Quantities by legend (batch 5 Task 5): setMode('box') draws a band like Window and gives its world rect to
+// opts.onBox([x0, y0, x1, y1]) (nothing is selected); setMode('pick') gives a click's hit entity (or -1) to opts.onPick(i).
+// setMarks([{ idx, colour }]) strokes those entities in their colour on the screen (as an export's extra; the page draws the
+// number badges in onDraw); zoomTo(idx) fits the view to those entities.
 'use strict';
 (function () {
 const BG = '#1e1e1e', UNDER = '#6b6b6b', LIGHT = '#e0e0e0', SEL = '#ffa726', HI = '#26c6da', HOVER = 'rgba(255,255,255,0.45)', SNAP = '#00e676';
@@ -51,7 +55,7 @@ function create(canvas, R, opts) {
   const colors = R.layers.map(l => layerColor(l.color));
   const slots = [...new Set(colors)], slotOf = Uint32Array.from(colors.map(c => slots.indexOf(c)));
   const sel = new Uint8Array(n), hi = new Uint8Array(n);
-  let nSel = 0, nHi = 0, handleIdx = null;
+  let nSel = 0, nHi = 0, handleIdx = null, rowMarks = [];
   let V = null, fitScale = 1, W = 0, H = 0, dpr = 1;
   let mode = 'select', toolOn = false, snapOn = false, mouse = null, moved = false, hover = -1, snapPt = null, band = null, drag = null;
   let baseDirty = true, raf = 0, dead = false;
@@ -117,7 +121,8 @@ function create(canvas, R, opts) {
       for (let k = cnt[c]; k < cnt[c + 1]; k++) trace(g, order[k], R, view);
       g.strokeStyle = slots[c]; g.stroke();
     }
-    for (const x of extra || []) {   // the export's measured entities, each in its measurement's colour
+    // the export's measured entities (or the screen's legend rows), each in its measurement's colour
+    for (const x of (marks ? rowMarks : extra) || []) {
       if (!x.idx.length) continue;
       g.beginPath();
       for (let k = 0; k < x.idx.length; k++) trace(g, x.idx[k], R, view);
@@ -174,7 +179,7 @@ function create(canvas, R, opts) {
     }
     if (band) {
       const x = Math.min(band[0], band[2]), y = Math.min(band[1], band[3]), w = Math.abs(band[2] - band[0]), h = Math.abs(band[3] - band[1]);
-      const win = mode === 'window';
+      const win = mode !== 'crossing';
       ctx.setLineDash(win ? [] : [6, 4]);
       ctx.fillStyle = win ? 'rgba(79,195,247,0.12)' : 'rgba(129,199,132,0.12)'; ctx.fillRect(x, y, w, h);
       ctx.lineWidth = 1; ctx.strokeStyle = win ? '#4fc3f7' : '#81c784'; ctx.strokeRect(x, y, w, h);
@@ -197,6 +202,17 @@ function create(canvas, R, opts) {
     canvas.height = base.height = Math.round(h * dpr);
     if (!V) fit();
     schedule(true);
+  }
+  // the view around these entities (with a margin; a single point gets a small window); none: unchanged
+  function zoomTo(list) {
+    const bb = G.bb;
+    let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+    for (const i of list) if (bb[4 * i] === bb[4 * i]) { a = Math.min(a, bb[4 * i]); b = Math.min(b, bb[4 * i + 1]); c = Math.max(c, bb[4 * i + 2]); d = Math.max(d, bb[4 * i + 3]); }
+    if (a !== Infinity) {
+      const pad = Math.max(c - a, d - b, 1 / fitScale * 50) * 0.5;
+      V = TV.makeView([a + G.ox - pad, b + G.oy - pad, c + G.ox + pad, d + G.oy + pad], W || 1, H || 1, R.origin);
+    }
+    moved = true; schedule(true);
   }
   function fit() {
     V = TV.makeView(R.bbox, W || 1, H || 1, R.origin);
@@ -246,7 +262,7 @@ function create(canvas, R, opts) {
     if (Math.abs(x - drag.x0) > DRAG_PX || Math.abs(y - drag.y0) > DRAG_PX) drag.moved = true;
     if (drag.tool) return;
     [x, y] = clampPos(e);
-    if (mode !== 'select' && (band || Math.abs(x - drag.x0) > DRAG_PX || Math.abs(y - drag.y0) > DRAG_PX)) { band = [drag.x0, drag.y0, x, y]; schedule(); }
+    if ((mode === 'window' || mode === 'crossing' || mode === 'box') && (band || Math.abs(x - drag.x0) > DRAG_PX || Math.abs(y - drag.y0) > DRAG_PX)) { band = [drag.x0, drag.y0, x, y]; schedule(); }
   }
   function onUp(e) {
     window.removeEventListener('mousemove', onDragMove);
@@ -264,11 +280,14 @@ function create(canvas, R, opts) {
     if (band) {
       const a = TV.toWorld(V, band[0], band[1]), b = TV.toWorld(V, band[2], band[3]);
       band = null;
+      if (mode === 'box') { if (o.onBox) o.onBox([Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]); schedule(); return; }
       setSel(TV.boxSelect(G, R, [a[0], a[1], b[0], b[1]], mode, layerOn), d.shift ? 'add' : 'replace');
       return;
     }
     if (d.moved) return;   // a drag in Select mode is not a click
     const w = TV.toWorld(V, d.x0, d.y0), i = TV.hitTest(G, R, w[0], w[1], tol(CLICK_PX), layerOn);
+    if (mode === 'box') return;
+    if (mode === 'pick') { if (o.onPick) o.onPick(i); return; }
     if (d.shift) { if (i >= 0) setSel([i], 'toggle'); } else setSel(i >= 0 ? [i] : [], 'replace');
   }
   function onMove(e) {
@@ -307,7 +326,8 @@ function create(canvas, R, opts) {
     canvas, R,
     view: () => V,
     fit,
-    setMode(m) { mode = m === 'window' || m === 'crossing' ? m : 'select'; },
+    setMode(m) { mode = ['window', 'crossing', 'box', 'pick'].includes(m) ? m : 'select'; band = null; schedule(); },
+    mode: () => mode,
     setTool(on) { toolOn = !!on; band = null; schedule(); },
     requestDraw: () => schedule(),
     toScreen: (x, y) => V ? TV.toScreen(V, x, y) : null,
@@ -329,22 +349,22 @@ function create(canvas, R, opts) {
     // hidden layers are turned on -> { n: entities found, layersOn: indices of the layers turned on }
     highlight(handles) {
       hi.fill(0); nHi = 0;
-      const m = byHandle(), bb = G.bb;
-      let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+      const m = byHandle(), found = [];
       const layersOn = [];
       for (const hd of handles) for (const i of m.get(hd) || []) {
         if (hi[i]) continue;
-        hi[i] = 1; nHi++;
+        hi[i] = 1; nHi++; found.push(i);
         if (!layerOn[R.layer[i]]) { layerOn[R.layer[i]] = 1; layersOn.push(R.layer[i]); }
-        if (bb[4 * i] === bb[4 * i]) { a = Math.min(a, bb[4 * i]); b = Math.min(b, bb[4 * i + 1]); c = Math.max(c, bb[4 * i + 2]); d = Math.max(d, bb[4 * i + 3]); }
       }
-      if (a !== Infinity) {
-        const pad = Math.max(c - a, d - b, 1 / fitScale * 50) * 0.5;
-        V = TV.makeView([a + G.ox - pad, b + G.oy - pad, c + G.ox + pad, d + G.oy + pad], W || 1, H || 1, R.origin);
-      }
-      moved = true; schedule(true);
+      zoomTo(found);
       return { n: nHi, layersOn };
     },
+    zoomTo,
+    // the legend rows' matches: [{ idx, colour }] (entity indices), drawn until replaced; marks() -> [{ n, colour }] (test hook)
+    setMarks(list) { rowMarks = (list || []).map(x => ({ idx: x.idx, colour: x.colour })); schedule(true); },
+    marks: () => rowMarks.map(x => ({ n: x.idx.length, colour: x.colour })),
+    // every entity holding one of the handles, in index order
+    indicesOf(handles) { const m = byHandle(), out = new Set(); for (const hd of handles) for (const i of m.get(hd) || []) out.add(i); return [...out].sort((a, b) => a - b); },
     highlightedHandles: () => Array.from(indices(hi), i => R.handles[i]),
     setUnder(on) { underOn = !!(U && on); schedule(true); },
     exportFrame,
