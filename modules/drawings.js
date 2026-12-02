@@ -360,7 +360,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   // One reply holds at most legendLimits.chars of handle text (the worker leaves the rest out: those rows' handles are
   // searched again, for that row only, when asked for); a result over the budget is never cached.
   const LEGEND_LRU = 8, LEGEND_QUEUE = 2;
-  const legendLimits = { chars: 64 * 1024 * 1024 };   // _legendLimits: test hook
+  // chars: handle text in one reply; applyHandles (R14): Σ handles_count of the items of one legend save
+  const legendLimits = { chars: 64 * 1024 * 1024, applyHandles: 1000000 };   // _legendLimits: test hook
   const legendResults = new Map(), legendInflight = new Map(), legendStats = { runs: 0, shared: 0, hits: 0 };
   let legendQueued = 0;
   const legendChars = r => r.rows.reduce((n, x) => n + (x.handles_text ? x.handles_text.length : 0), 0);
@@ -1803,7 +1804,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   //    two items of one row and metric family, is a duplicate on both. One 409 (code confirm_checks) lists each item that
   //    needs a confirmation with every gate it needs; a refusal of an item (row, unit, quantity) is a 400 naming it;
   // 3. everything is saved (insertSelection, each row recomputed: an imported row keeps its client qty, its measured
-  //    total is still checked), or nothing. One audit entry (legend_apply), counts only.
+  //    total is still checked), or nothing. One audit entry (legend_apply, R14): the measurements it created with their
+  //    row, metric and confirmed gates (ids and gate names only).
+  // R14: Σ handles_count of the items ≤ legendLimits.applyHandles, else 400 before anything is planned or written.
   // A new take-off row is not made here (new_row is refused): the UI creates it with the row form first.
   const ITEM_FIELDS = ['rowKey', 'row_id', 'metric', 'nested', 'label', 'handles_sha', 'expect_qty', 'confirm_incomplete', 'confirm_duplicate', 'confirm_overlap', 'confirm_uom', 'confirm_mixed_blocks'];
   const ITEM_GATES = ['incomplete', 'duplicate', 'mixed_blocks', 'uom', 'overlap'];
@@ -1843,12 +1846,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     const r = await legendResult(d, q, undefined, items.map(it => it.rowKey));
     const byId = new Map(r.rows.map(x => [x.id, x]));
     const stale = () => conflictBody({ error: 'the legend changed: review the preview again', ...previewBody(q, r, d) });
+    // an item always carries the handles_sha of a sampled row: a row now without a sample (or gone) is a changed legend
     for (const it of items) {
       const x = byId.get(it.rowKey);
-      if (!x) stale();
-      if (!x.sample) bad(`legend row ${it.rowKey} has no sample: nothing to save`);
+      if (!x || !x.sample) stale();
       if (x.handles_sha !== it.handles_sha || x.metric !== it.metric || (it.nested !== undefined && it.nested !== !!x.nested) || !sameQty(x.qty, it.expect_qty)) stale();
     }
+    // R14: one save holds at most legendLimits.applyHandles handles in all (before any per-row search or plan)
+    const total = items.reduce((n, it) => n + byId.get(it.rowKey).handles_count, 0);
+    if (total > legendLimits.applyHandles) bad(`the chosen legend rows match ${total} entities in all: at most ${legendLimits.applyHandles} in one save, save them in parts`);
     for (const it of items) {
       const x = byId.get(it.rowKey);
       if (x.handles_count > MAX_HANDLES) bad(`legend row ${it.rowKey} matches ${x.handles_count} entities: more than one selection can hold (${MAX_HANDLES})`);
@@ -1866,7 +1872,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
       const x = byId.get(it.rowKey);
       const m = { row_id: it.row_id, tool: 'dxf_selection', metric: x.metric, nested: !!x.nested, width: null, depth: null, factor: 1, layer: null, block: null, color: null,
         label: it.label !== null ? it.label : (x.label || '').slice(0, 200).trim() || null, qty_unit: legend.QTY_UNIT[x.metric] };
-      return { it, m, sp: selectionPlan(d, m, x.sel) };
+      return { it, x, m, sp: selectionPlan(d, m, x.sel) };
     });
     // per item, its handles that another item of this save also holds (any rows), or whose geometry (geomKey) another
     // item on the same row and metric family holds: a duplicate on both items, as crossDuplicates is against stored ones
@@ -1901,6 +1907,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
           }
           selectionQty(m, sp.base);
         } catch (e) { named(e); }
+        if (m.qty !== P.x.qty) stale();   // defensive: the saved qty is the previewed one, bit for bit
         const c = selectionCounts(m, sp, d.sha256, t.id, crossItems[i]);
         const fired = { incomplete: sp.gates.incomplete, duplicate: c.duplicates > 0, mixed_blocks: !!sp.gates.mixed, uom: g.uom, overlap: c.overlapping > 0 };
         const gates = ITEM_GATES.filter(k => fired[k] && !it['confirm_' + k]);
@@ -1911,10 +1918,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
       if (need.length) conflictBody({ error: 'confirm the checks of the legend items', code: 'confirm_checks', items: need });
       const saved = checked.map(({ P, c, fired }) => ({ id: insertSelection(P.m, P.sp, d, t, me, fired.uom ? 1 : 0, c.duplicates), P }));
       const rowIds = [...new Set(plans.map(P => P.m.row_id))], rows = rowIds.map(id => ({ row_id: id, row_qty: recompute(id) }));
-      const confirmed = Object.fromEntries(ITEM_GATES.map(k => [k, checked.filter(x => x.fired[k]).length]));
-      const byMetric = {};
-      for (const P of plans) byMetric[P.m.metric] = (byMetric[P.m.metric] || 0) + 1;
-      audit(me, 'legend_apply', 'drawings', d.id, { drawing_id: d.id, source: q.source, items: plans.length, rows: rowIds.length, by_metric: byMetric, confirmed });
+      // R14: what it created, ids and gate names only (never handles or geometry)
+      audit(me, 'legend_apply', 'drawings', d.id, { items: plans.length,
+        measurements: saved.map(({ id, P }, i) => ({ id, row_id: P.m.row_id, metric: P.m.metric, confirmed: ITEM_GATES.filter(k => checked[i].fired[k]) })) });
       return { ok: 1, measurements: saved.map(({ id, P }) => ({ id, item: P.it.rowKey, row_id: P.m.row_id, qty: P.m.qty, qty_unit: P.m.qty_unit, handles_count: P.m.handles_count })), rows };
     });
     return reply(res, 200, out);

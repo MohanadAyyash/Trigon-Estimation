@@ -3427,9 +3427,22 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         r = await apply(b);
         assert.strictEqual(r.s, 400, JSON.stringify(b).slice(0, 120)); assert.match(r.j.error, msg);
       }
-      // after the search: a text without a sample, a row of another tender, a count onto an m2 row (the unit refusal, never "fixed")
+      // after the search: a text without a sample (the item claims a sampled row: the legend changed → 409 fresh), a row of
+      // another tender, a count onto an m2 row (the unit refusal, never "fixed")
       r = await apply({ ...BOX, items: [{ rowKey: 'b1', row_id: rM2, metric: 'area', handles_sha: 'a'.repeat(64), expect_qty: 0 }] });
-      assert.strictEqual(r.s, 400); assert.strictEqual(r.j.error, 'legend row b1 has no sample: nothing to save');
+      assert.strictEqual(r.s, 409); assert.strictEqual(r.j.error, 'the legend changed: review the preview again'); assert.deepStrictEqual(r.j.rows, p.rows);
+      // R14: at most applyHandles handles in one save (Σ handles_count) → 400 before anything is written
+      {
+        const LIM = ctx.drawings._legendLimits, cap0 = LIM.applyHandles;
+        LIM.applyHandles = 4;   // b2 (3) + b3 (2) = 5
+        try {
+          r = await apply({ ...BOX, items: [item(p, 'b2', rNr), item(p, 'b3', rM2)] });
+          assert.strictEqual(r.s, 400); assert.strictEqual(r.j.error, 'the chosen legend rows match 5 entities in all: at most 4 in one save, save them in parts');
+          LIM.applyHandles = 5;
+          r = await apply({ ...BOX, items: [item(p, 'b2', rNr), item(p, 'b3', rM2, { row_id: 999999 })] });
+          assert.strictEqual(r.s, 400); assert.strictEqual(r.j.error, 'row not found in this tender', 'exactly at the cap: past the cap check');
+        } finally { LIM.applyHandles = cap0; }
+      }
       r = await apply({ ...BOX, items: [item(p, 'b3', 999999)] });
       assert.strictEqual(r.s, 400); assert.deepStrictEqual(r.j, { error: 'row not found in this tender', item: 'b3' });
       r = await apply({ ...BOX, items: [item(p, 'b3', rM2), item(p, 'b2', rM2)] });
@@ -3517,8 +3530,8 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         await ok(call('DELETE', `measurements/${man.id}`, null, qs), 'delete manual');
       }
       // audit: one summary entry with counts (never handles or coordinates); no per-measurement entries
-      assert.deepStrictEqual(audits('legend_apply'), [{ drawing_id: DA, source: 'box', items: 4, rows: 4, by_metric: { count: 1, area: 2, open_length: 1 },
-        confirmed: { incomplete: 0, duplicate: 0, mixed_blocks: 0, uom: 0, overlap: 0 } }]);
+      assert.deepStrictEqual(audits('legend_apply'), [{ items: 4, measurements: [{ id: ms[0].id, row_id: rNr, metric: 'count', confirmed: [] }, { id: ms[1].id, row_id: rM2, metric: 'area', confirmed: [] },
+        { id: ms[2].id, row_id: rM, metric: 'open_length', confirmed: [] }, { id: ms[3].id, row_id: rImp, metric: 'area', confirmed: [] }] }], 'R14: ids and gate names only');
       assert.strictEqual(audits('measure').length, measure0 + 1, 'only the manual selection above wrote a measure entry');
       // saved again onto the same row: the overlap gate of a selection
       r = await apply({ ...BOX, items: [item(p, 'b3', rM2)] });
@@ -3561,10 +3574,13 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
       // a catalogue save: an anonymous block (*U…) row saves like any count; the same geometry under two handles in two
       // items of one row is a duplicate on both (geomKey), on two rows it is not
       {
-        const { dxf, sec, tables, layer, line, insert, block } = FX;
+        const { dxf, sec, tables, layer, line, insert, block, hatch, lwp, rect } = FX;
         const TB = (await ok(call('POST', 'tenders', { title: 'Test Legend Catalogue', kind: 'rta' }, qs), 'tender')).id;
         const ub = await upload(TB, 'Catalogue plan', Buffer.from(dxf([...tables([layer('EDGE-A'), layer('EDGE-B'), layer('SIGNS')]), ...sec('BLOCKS', [...block('*U1', [])]),
-          ...sec('ENTITIES', [...line('G1', 'EDGE-A', 0, 0, 10, 0), ...line('G2', 'EDGE-B', 0, 0, 10, 0), ...insert('U1', '*U1', 'SIGNS', 0, 50), ...insert('U2', '*U1', 'SIGNS', 9, 50)])])), qs);
+          ...sec('ENTITIES', [...line('G1', 'EDGE-A', 0, 0, 10, 0), ...line('G2', 'EDGE-B', 0, 0, 10, 0), ...insert('U1', '*U1', 'SIGNS', 0, 50), ...insert('U2', '*U1', 'SIGNS', 9, 50),
+            // a hatch and its own boundary polyline (the same geometry, two handles); a kerb line with a top-level MLINE (no position)
+            ...hatch('HP', 'PAVE', 'ANSI31', rect(0, 100, 10, 10)), ...lwp('PB', rect(0, 100, 10, 10), true, 'PAVE-EDGE'),
+            ...line('KL', 'KERB', 0, 200, 5, 200), [0, 'MLINE'], [5, 'ML'], [8, 'KERB']])])), qs);
         assert.strictEqual((await waitDone(ub.j.id, qs)).status, 'ready');
         await ok(call('PUT', `drawings/${ub.j.id}/units`, { units: 'm' }, qs), 'units');
         const rowB = async (description, unit) => (await ok(call('POST', `tenders/${TB}/rows`, { description, unit }, qs), 'row')).id;
@@ -3578,6 +3594,32 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         assert.deepStrictEqual(sv.measurements.map(x => [x.row_id, x.qty, x.qty_unit]), [[rE, 10, 'm'], [rE2, 10, 'm'], [rS, 2, 'nr']]);
         assert.deepStrictEqual(db.prepare('SELECT label, duplicate FROM measurements WHERE id IN (?, ?, ?) ORDER BY id').all(...sv.measurements.map(x => x.id)).map(x => ({ ...x })),
           [{ label: 'EDGE-A', duplicate: 0 }, { label: 'EDGE-B', duplicate: 0 }, { label: '*U1', duplicate: 0 }]);
+        // the confirmed paths: stored flags and the audit's gate names
+        const mRow = x => ({ ...db.prepare('SELECT incomplete, duplicate, uom_confirmed, qty FROM measurements WHERE id=?').get(x.id) });
+        const rP = await rowB('Fake paving', 'm2'), rK = await rowB('Fake kerb', 'm'), rOdd = await rowB('Fake edging (odd unit)', 'lin.ft');
+        // a hatch and its boundary on one m2 row: a duplicate on both, saved once confirmed
+        const hp = cp.rows.find(x => x.name === 'PAVE'), pb = cp.rows.find(x => x.name === 'PAVE-EDGE');
+        assert.deepStrictEqual([hp.metric, pb.metric, hp.qty, pb.qty], ['area', 'area', 100, 100]);
+        r = await ap({ items: [item(cp, hp.id, rP), item(cp, pb.id, rP)] });
+        assert.strictEqual(r.s, 409); assert.deepStrictEqual(r.j.items.map(x => [x.item, x.gates]), [[hp.id, ['duplicate']], [pb.id, ['duplicate']]]);
+        const sd = await ok(ap({ items: [item(cp, hp.id, rP, { confirm_duplicate: true }), item(cp, pb.id, rP, { confirm_duplicate: true })] }), 'confirmed duplicate');
+        assert.deepStrictEqual(sd.measurements.map(mRow), [{ incomplete: 0, duplicate: 1, uom_confirmed: 0, qty: 100 }, { incomplete: 0, duplicate: 1, uom_confirmed: 0, qty: 100 }]);
+        assert.deepStrictEqual(audits('legend_apply').at(-1).measurements.map(x => x.confirmed), [['duplicate'], ['duplicate']]);
+        // the kerb row with its unplaced MLINE: incomplete, saved once confirmed
+        const kr = cp.rows.find(x => x.name === 'KERB');
+        assert.deepStrictEqual([kr.qty, kr.flags.incomplete, kr.flags.unplaced], [5, true, 1]);
+        r = await ap({ items: [item(cp, kr.id, rK)] });
+        assert.strictEqual(r.s, 409); assert.deepStrictEqual(r.j.items.map(x => [x.item, x.gates, x.counts.dropped]), [[kr.id, ['incomplete'], 1]]);
+        const si = await ok(ap({ items: [item(cp, kr.id, rK, { confirm_incomplete: true })] }), 'confirmed incomplete');
+        assert.deepStrictEqual(si.measurements.map(mRow), [{ incomplete: 1, duplicate: 0, uom_confirmed: 0, qty: 5 }]);
+        assert.deepStrictEqual(audits('legend_apply').at(-1), { items: 1, measurements: [{ id: si.measurements[0].id, row_id: rK, metric: 'open_length', confirmed: ['incomplete'] }] });
+        // an odd-unit row: confirm_uom (uom_confirmed = 1); the overlap with the EDGE-A measurement saved above is on another row
+        r = await ap({ items: [item(cp, id('EDGE-A'), rOdd)] });
+        assert.strictEqual(r.s, 409); assert.deepStrictEqual(r.j.items.map(x => [x.gates, x.row_unit, x.qty_unit]), [[['uom'], 'lin.ft', 'm']]);
+        const su = await ok(ap({ items: [item(cp, id('EDGE-A'), rOdd, { confirm_uom: true })] }), 'confirmed uom');
+        assert.deepStrictEqual(su.measurements.map(mRow), [{ incomplete: 0, duplicate: 0, uom_confirmed: 1, qty: 10 }]);
+        assert.deepStrictEqual(audits('legend_apply').at(-1).measurements.map(x => x.confirmed), [['uom']]);
+        assert.ok(!JSON.stringify(audits('legend_apply')).match(/"(G1|G2|HP|PB|KL|ML|U1)"|handles|bbox/), 'no handles or geometry in the audit');
       }
     }
     // ---- restart while parsing: a drawing left 'parsing' is parsed again on start --------------------------
