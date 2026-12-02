@@ -2,6 +2,7 @@
 const I18N = {
   en: {
     app_title: 'Trigon Estimation',
+    sw_update_ready: 'A new version is ready.', sw_reload: 'Reload',
     menu: 'Menu',
     login: 'Sign in', logout: 'Sign out', username: 'Username', password: 'Password', bad_login: 'Wrong username or password.',
     create_admin: 'Create admin account', setup_intro: 'First start: create the administrator account.', server_unreachable: 'The server cannot be reached.',
@@ -249,6 +250,7 @@ const I18N = {
   },
   ar: {
     app_title: 'تريجون للتسعير',
+    sw_update_ready: 'نسخة جديدة جاهزة.', sw_reload: 'إعادة التحميل',
     menu: 'القائمة',
     login: 'دخول', logout: 'خروج', username: 'اسم المستخدم', password: 'كلمة المرور', bad_login: 'اسم المستخدم أو كلمة المرور غير صحيحة.',
     create_admin: 'إنشاء حساب المدير', setup_intro: 'أول تشغيل: أنشئ حساب المدير.', server_unreachable: 'لا يمكن الوصول إلى الخادم.',

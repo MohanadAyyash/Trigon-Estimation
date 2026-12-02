@@ -2474,5 +2474,26 @@
     await route();
   }
   window.addEventListener('hashchange', () => { if (me) route(true); });
+
+  // ---- installable app: the service worker (sw.js) opens the app from the device's cache; after an update a bar offers
+  // the new version. Not on a first install (nothing to refresh), and a page is reloaded only on the user's say-so.
+  if ('serviceWorker' in navigator) {
+    let asked = false;
+    const offer = onReload => {
+      if ($('#sw-update')) return;
+      document.body.append(h('div', { id: 'sw-update', class: 'banner banner-info', role: 'status' }, h('span', null, t('sw_update_ready')),
+        h('button', { type: 'button', onclick: () => { asked = true; onReload(); } }, t('sw_reload'))));
+    };
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('/sw.js').then(reg => {
+      const waiting = w => { if (w && navigator.serviceWorker.controller) offer(() => w.postMessage('update')); };
+      if (reg.waiting) waiting(reg.waiting);
+      reg.addEventListener('updatefound', () => { const w = reg.installing; if (w) w.addEventListener('statechange', () => { if (w.state === 'installed') waiting(w); }); });
+    }).catch(() => { /* not available (plain http on another computer, private mode): the app works from the server */ });
+    // the new version took over: reload this page if the user asked here; another open page gets the bar (unsaved work stays)
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (asked) location.reload(); else if (hadController) offer(() => location.reload());
+    });
+  }
   boot();
 })();

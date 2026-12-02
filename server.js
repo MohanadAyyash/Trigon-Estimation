@@ -202,7 +202,7 @@ async function api(req, res, url) {
 
 // ---- static files -------------------------------------------------------------
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.json': 'application/json; charset=utf-8',
-  '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
+  '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8', '.webmanifest': 'application/manifest+json' };
 const PUB = path.join(__dirname, 'public');
 // server code the browser also runs, served from its one source file (never copied under public/): the manual take-off
 // formulas (UMD) behind the measuring tools' preview, a measurement's formula text (the list and the Excel report) and a
@@ -210,6 +210,18 @@ const PUB = path.join(__dirname, 'public');
 const SHARED = { '/lib/takeoff/manual.js': path.join(__dirname, 'lib', 'takeoff', 'manual.js'), '/lib/takeoff/formula.js': path.join(__dirname, 'lib', 'takeoff', 'formula.js'),
   '/lib/draft.js': path.join(__dirname, 'lib', 'draft.js'), '/lib/takeoff/match.js': path.join(__dirname, 'lib', 'takeoff', 'match.js'),
   '/lib/units.js': path.join(__dirname, 'lib', 'units.js') };
+// the app's version: one hash of the files the app is made of (public/ except sw.js, and the shared files above), computed
+// once at startup. sw.js carries it (__VERSION__), so after each update a browser sees a new sw.js and fetches the new
+// files once; until then the installed app opens from its cache.
+const appVersion = (dir, extra = []) => {
+  const h = crypto.createHash('sha256'), sw = path.join(dir, 'sw.js');
+  const add = (name, p) => { const b = fs.readFileSync(p); h.update(name + '\0' + b.length + '\0').update(b); };
+  const walk = d => { for (const f of fs.readdirSync(d).sort()) { const p = path.join(d, f); if (fs.statSync(p).isDirectory()) walk(p); else if (p !== sw) add(path.relative(dir, p).split(path.sep).join('/'), p); } };
+  walk(dir); for (const [name, p] of extra) add(name, p);
+  return h.digest('hex').slice(0, 12);
+};
+const APP_VERSION = appVersion(PUB, Object.entries(SHARED));
+const SW = path.join(PUB, 'sw.js');
 function serveStatic(req, res, url) {
   let rel; try { rel = decodeURIComponent(url.pathname); } catch (e) { return send(res, 400, 'bad request'); }
   if (rel === '/') rel = '/index.html';
@@ -219,8 +231,10 @@ function serveStatic(req, res, url) {
   // (a 304 when nothing changed, so nothing is downloaded again)
   fs.readFile(file, (err, buf) => {
     if (err) return send(res, 404, 'not found');
+    if (file === SW) buf = Buffer.from(buf.toString('utf8').replace('__VERSION__', APP_VERSION));
     const etag = '"' + crypto.createHash('sha1').update(buf).digest('hex') + '"';
     const headers = { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', ETag: etag };
+    if (file === SW) headers['Service-Worker-Allowed'] = '/';
     if (req.headers['if-none-match'] === etag) { res.writeHead(304, { 'Cache-Control': 'no-cache', ETag: etag }); return res.end(); }
     send(res, 200, buf, headers);
   });
@@ -258,4 +272,4 @@ if (require.main === module) {
   // the server with an IPC channel (the tests) asks for the same clean stop with a 'shutdown' message.
   if (typeof process.send === 'function') process.on('message', m => { if (m === 'shutdown') stop(); });
 }
-module.exports = { server, db, ctx };
+module.exports = { server, db, ctx, appVersion };
