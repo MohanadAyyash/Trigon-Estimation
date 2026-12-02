@@ -13,6 +13,7 @@ const { imageSize } = require('../lib/takeoff/imagesize.js');
 const calib = require('../lib/takeoff/calib.js');
 const manual = require('../lib/takeoff/manual.js');
 const compare = require('../lib/takeoff/compare.js');
+const { selectionBase } = require('../lib/dxf/select.js');   // a selection's base from its total in drawing units
 
 const MAX_QTY = 1e12;                          // the same cap as an imported or edited row qty (tenders.js MAX)
 const MAX_BYTES = 100 * 1024 * 1024;           // the only route above the 20 MB JSON limit (DXF and PDF)
@@ -1276,8 +1277,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   const finNum = v => typeof v === 'number' && Number.isFinite(v);
   // the DXF tools' qty from their base (metres, m2 or nr): base × (width ?? 1) × (depth ?? 1) × factor (width/depth in metres)
   const dxfQty = (base, m) => base * (m.width ?? 1) * (m.depth ?? 1) * m.factor;
-  // a selection's base from its total in drawing units: lengths × f, areas × f², counts as they are (f = UNIT_TO_M[units])
-  const selectionBase = (raw, metric, f) => metric === 'count' ? raw : metric === 'area' ? raw * f * f : raw * f;
   const optBool = (b, k) => { if (b[k] !== undefined && typeof b[k] !== 'boolean') bad(k + ' must be true or false'); return b[k] === true; };
   const optText = (b, k, max) => {
     if (b[k] === undefined || b[k] === null) return null;

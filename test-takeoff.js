@@ -389,4 +389,134 @@ assert.throws(() => imageSize(makePdf()), notImage, 'a PDF is not an image');
   assert.deepStrictEqual(C.rowTotals([]), []);
 }
 
+// ---- take-off batch 5: legend rows, signatures, matches, sample pick and catalogue (lib/takeoff/legend.js) --------
+{
+  const L = require('./lib/takeoff/legend.js');
+  const { selectionTotals } = require('./lib/dxf/select.js');
+  const { parseDxf } = require('./lib/dxf/parse.js'), { flatten } = require('./lib/dxf/geometry.js');
+  const FX = require('./test/fixtures/make-legend.js');
+  const flatOf = s => flatten(parseDxf(s));
+  const near = (a, b, msg) => assert.ok(Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(b)), (msg || '') + ' ' + a + ' vs ' + b);
+  const flat = flatOf(FX.legendDxf()), E = FX.LEGEND_EXPECT;
+  const pv = (q, f = 1) => L.preview(flat, L.cleanRequest(q), { f });
+  const sorted = a => [...a].sort();
+
+  // signatures (plan table, R10)
+  const byH = h => flat.find(e => e.handle === h);
+  assert.deepStrictEqual(L.signatureOf(byH('P1')), { type: 'block', block: 'LP' });
+  assert.deepStrictEqual(L.signatureOf(byH('H1')), { type: 'hatch', pattern: 'AR-CONC', gradient: false, color: 'aci:8', layer: 'HATCH-CONC' });
+  assert.deepStrictEqual(L.signatureOf(byH('K1')), { type: 'line', layer: 'KERB', linetype: 'DASHED', color: 'aci:7' });
+  assert.deepStrictEqual(L.signatureOf(byH('A1')), { type: 'closed', layer: 'ASPHALT', linetype: 'CONTINUOUS', color: 'aci:7' });
+  assert.strictEqual(L.signatureOf(byH('N1')), null, 'text is never a sample');
+  // labels: the last $0$ segment; ∅ / Ø → ⌀
+  assert.strictEqual(L.shortName('X$0$Y$0$PAVING TYPE 01'), 'PAVING TYPE 01'); assert.strictEqual(L.shortName('KERB'), 'KERB');
+  assert.strictEqual(L.normLabel(' PIPE ∅200 /  Ø150 '), 'PIPE ⌀200 / ⌀150');
+
+  // (a) legend box: 7 rows, paired by vertical overlap; the title has no sample; MH has no text
+  const rows = L.legendRows(flat, FX.LEGEND_RECT);
+  assert.deepStrictEqual(rows.map(r => [r.id, r.status, r.text, r.sample && r.sample.handle]), [['b1', 'no_sample', 'LEGEND', null], ['b2', 'paired', 'LIGHT POLE', 'LG1'],
+    ['b3', 'paired', 'CONCRETE PAVING', 'LG2'], ['b4', 'paired', 'KERB', 'LG3'], ['b5', 'paired', 'KERB RED', 'LG4'], ['b6', 'paired', 'أسفلت طرق', 'LG5'], ['b7', 'unnamed', null, 'LG6']]);
+  assert.strictEqual(rows[6].label, 'MH', 'an unnamed sample is labelled from its block');
+  // matches: the legend's own samples are never counted (the legend box is excluded); a title block excluded on request
+  const box = pv({ source: 'box', rect: FX.LEGEND_RECT, exclude: [FX.TITLE_RECT] });
+  const q = id => box.rows.find(r => r.id === id);
+  assert.strictEqual(q('b1').sample, null); assert.strictEqual(q('b1').qty, undefined, 'no sample: no quantity');
+  assert.deepStrictEqual([q('b2').metric, q('b2').qty, q('b2').nested, sorted(q('b2').handles)], ['count', E.lp, false, ['P1', 'P2', 'P3']], 'LP: top-level only, not LP2, not the legend');
+  assert.deepStrictEqual([q('b3').metric, q('b3').qty, sorted(q('b3').handles)], ['area', E.conc, ['H1', 'H2']], 'AR-CONC grey on HATCH-CONC: not red, not ANSI31, not another layer');
+  assert.deepStrictEqual([q('b4').metric, q('b4').qty, sorted(q('b4').handles)], ['open_length', E.kerb, ['K1', 'K2']], 'KERB DASHED: not CONTINUOUS, not red');
+  assert.deepStrictEqual([q('b5').qty, q('b5').handles], [E.kerbRed, ['K4']]);
+  assert.deepStrictEqual([q('b6').metric, q('b6').qty, sorted(q('b6').handles)], ['area', E.asphalt, ['A1', 'A2']], 'closed: area by default (no open shape on ASPHALT); not HIDDEN');
+  assert.deepStrictEqual([q('b7').qty, q('b7').label], [E.mh, 'MH']);
+  assert.ok(box.rows.every(r => !r.sample || (r.cross.count === 0 && !r.handles.some(h => h.startsWith('L')))), 'no legend sample counted, no cross-row duplicate');
+  // without the title block excluded, its elements count
+  const all = pv({ source: 'box', rect: FX.LEGEND_RECT });
+  assert.deepStrictEqual(['b2', 'b3', 'b4'].map(id => all.rows.find(r => r.id === id).qty), [E.lp + E.title.lp, E.conc + E.title.conc, E.kerb + E.title.kerb]);
+  // preview quantity === selectionTotals over the same handles on the whole flat (the manual selection), with the unit factor
+  const f = 0.01, cm = pv({ source: 'box', rect: FX.LEGEND_RECT, exclude: [FX.TITLE_RECT] }, f);
+  for (const r of cm.rows.filter(x => x.sample)) {
+    const s = selectionTotals(flat, r.handles, r.metric, { nested: !!r.nested });
+    assert.strictEqual(r.sel.base, s.base, r.id + ' same base, bit for bit'); assert.deepStrictEqual(r.sel.used_handles, s.used_handles, r.id);
+    assert.strictEqual(r.qty, r.metric === 'count' ? s.base : r.metric === 'area' ? s.base * f * f : s.base * f, r.id);
+  }
+  // overrides: loosen KERB (no colour) → it also takes the red kerb: that handle is flagged on both rows
+  const loose = pv({ source: 'box', rect: FX.LEGEND_RECT, exclude: [FX.TITLE_RECT], overrides: { b4: { signature: { layer: 'KERB', linetype: 'DASHED' } } } });
+  const b4 = loose.rows.find(r => r.id === 'b4'), b5 = loose.rows.find(r => r.id === 'b5');
+  assert.strictEqual(b4.qty, E.kerb + E.kerbRed);
+  assert.deepStrictEqual([b4.cross, b5.cross], [{ count: 1, rows: ['b5'] }, { count: 1, rows: ['b4'] }]);
+  // nested on a block row; metric on a closed row; tighten a block with a layer
+  const ov = pv({ source: 'box', rect: FX.LEGEND_RECT, exclude: [FX.TITLE_RECT], overrides: { b2: { nested: true }, b6: { metric: 'closed_perimeter' }, b7: { signature: { block: 'mh', layer: 'nope' } } } });
+  assert.strictEqual(ov.rows.find(r => r.id === 'b2').qty, E.lp + E.lpNested);
+  assert.strictEqual(ov.rows.find(r => r.id === 'b6').qty, 200 + 60, 'perimeters 200 + 60');
+  assert.strictEqual(ov.rows.find(r => r.id === 'b7').qty, 0, 'block names without regard to case; the layer tightens');
+  for (const [o, msg] of [[{ b1: { metric: 'area' } }, /has no sample/], [{ zz: {} }, /unknown row/], [{ b2: { metric: 'area' } }, /does not apply to a block row/],
+    [{ b3: { nested: true } }, /nested applies to a block row only/], [{ b3: { signature: { layer: 'X' } } }, /needs pattern/], [{ b4: { signature: { block: 'X' } } }, /does not apply to a line row/],
+    [{ b4: { signature: {} } }, /at least one field/], [{ b3: { signature: { pattern: 'X', gradient: 'no' } } }, /gradient/]])
+    assert.throws(() => pv({ source: 'box', rect: FX.LEGEND_RECT, overrides: o }), e => e.legend && msg.test(e.message), JSON.stringify(o));
+  // request checks
+  for (const [b, msg] of [[{ source: 'x' }, /source/], [{ source: 'box' }, /rect/], [{ source: 'box', rect: [0, 0, 0, 5] }, /rect/], [{ source: 'sample' }, /handle/],
+    [{ source: 'catalogue', rect: [0, 0, 1, 1] }, /rect belongs/], [{ source: 'catalogue', exclude: [[0, 0]] }, /exclude/], [{ source: 'catalogue', extra: 1 }, /unknown field/],
+    [{ source: 'catalogue', overrides: { a: { metric: 'volume' } } }, /metric/], [{ source: 'catalogue', overrides: { a: { foo: 1 } } }, /unknown override/], [[], /object/]])
+    assert.throws(() => L.cleanRequest(b), e => e.legend && msg.test(e.message), JSON.stringify(b));
+  assert.throws(() => L.cleanRequest({ source: 'catalogue' }, { withRow: true }), /row must be/);
+
+  // matches(): exact on the signature fields; nested blocks only with nested
+  assert.deepStrictEqual(sorted(L.matches(flat, { type: 'block', block: 'LP' }, [FX.LEGEND_RECT, FX.TITLE_RECT])), ['P1', 'P2', 'P3']);
+  assert.deepStrictEqual(sorted(L.matches(flat, { type: 'block', block: 'LP' }, [FX.LEGEND_RECT, FX.TITLE_RECT], { nested: true })), ['P1', 'P2', 'P3', 'PG/p1', 'PG/p2']);
+  assert.deepStrictEqual(sorted(L.matches(flat, { type: 'hatch', pattern: 'AR-CONC', layer: 'hatch-conc' }, [])), ['H1', 'H2', 'H3', 'LG2', 'T3'], 'colour loosened');
+
+  // (b) sample pick: a hatch, a line, a block → one row each, labelled from the layer (a block: its name)
+  const ex = [FX.LEGEND_RECT, FX.TITLE_RECT];
+  const pick = h => pv({ source: 'sample', handle: h, exclude: ex }).rows;
+  assert.deepStrictEqual(pick('H2').map(r => [r.id, r.source, r.label, r.metric, r.qty]), [['s1', 'sample', 'HATCH-CONC', 'area', E.conc]]);
+  assert.deepStrictEqual(pick('K2').map(r => [r.label, r.metric, r.qty]), [['KERB', 'open_length', E.kerb]]);
+  assert.deepStrictEqual(pick('P2').map(r => [r.label, r.metric, r.qty]), [['LP', 'count', E.lp]]);
+  assert.strictEqual(pv({ source: 'sample', handle: 'H2' }).rows[0].qty, E.conc + 50 + E.title.conc, 'a pick has no legend box: only the user boxes are excluded');
+  assert.throws(() => pick('N1'), /a text cannot be a sample/); assert.throws(() => pick('NOPE'), /not found/);
+
+  // pairing: a hatch beats its own boundary line (same box); left-to-right text takes the sample on its left, Arabic the
+  // one on its right; a legend drawn as a block (two or more texts in it) gives rows from its contents
+  {
+    const { dxf, sec, tables, layer, lwp, rect, text, hatch, insert, block, line } = FX;
+    const fl2 = flatOf(dxf([...tables([layer('A'), layer('B')]), ...sec('ENTITIES', [...lwp('BD', rect(0, 0, 10, 5), true, 'A'), ...hatch('HT', 'A', 'ANSI31', rect(0, 0, 10, 5)), ...text('T1', 'A', 15, 1, 'PAVING'),
+      ...line('LL', 'A', 30, 21, 40, 21), ...text('T2', 'A', 45, 20, 'EDGE'), ...line('LR', 'B', 50, 21, 60, 21),
+      ...line('ML', 'A', 30, 41, 40, 41), ...text('T3', 'A', 45, 40, 'بردور'), ...line('MR', 'B', 50, 41, 60, 41)])]));
+    const r2 = L.legendRows(fl2, [-1, -1, 70, 50]);
+    const pairOf = t => (r2.find(r => r.text === t) || {}).sample;
+    assert.strictEqual(pairOf('PAVING').handle, 'HT'); assert.strictEqual(r2.find(r => r.sample && r.sample.handle === 'BD').status, 'unnamed');
+    assert.strictEqual(pairOf('EDGE').handle, 'LL', 'LTR: the left one on a tie'); assert.strictEqual(pairOf('بردور').handle, 'MR', 'Arabic: the right one on a tie');
+    const fl3 = flatOf(dxf([...tables([layer('A')]), ...sec('BLOCKS', [...block('SYM', [[0, 'CIRCLE'], [5, 'c'], [8, '0'], [10, 0], [20, 0], [40, 1], ...text('tt', '0', 0, 0, 'S')]),
+      ...block('LEG', [...insert('i1', 'SYM', 'A', 0, 1), ...text('a', 'A', 5, 0, 'ONE'), ...line('l', 'A', 0, 11, 2, 11), ...text('b', 'A', 5, 10, 'TWO')])]),
+      ...sec('ENTITIES', insert('LGB', 'LEG', 'A', 100, 100))]));
+    assert.deepStrictEqual(L.legendRows(fl3, [90, 90, 120, 120]).map(r => [r.text, r.sample && r.sample.handle]), [['TWO', 'LGB/l'], ['ONE', 'LGB/i1']], 'a symbol block with one text is one sample');
+    // a SOLID gradient fill is not a plain solid fill (R10)
+    const fl4 = flatOf(dxf(sec('ENTITIES', [...hatch('G1', 'A', 'SOLID', rect(0, 0, 1, 1), [[450, 1]]), ...hatch('G2', 'A', 'SOLID', rect(5, 0, 1, 1)), ...hatch('G3', 'A', 'SOLID', rect(9, 0, 2, 1), [[450, 0]])])));
+    assert.deepStrictEqual(L.preview(fl4, L.cleanRequest({ source: 'sample', handle: 'G2' })).rows[0].handles, ['G2', 'G3']);
+    // a placeholder of unknown shape (MLINE) on a matched layer makes the row incomplete, never adds to it
+    const fl5 = flatOf(dxf(sec('ENTITIES', [...line('K', 'KERB', 0, 0, 5, 0), [0, 'MLINE'], [5, 'ML'], [8, 'KERB']])));
+    const r5 = L.preview(fl5, L.cleanRequest({ source: 'sample', handle: 'K' })).rows[0];
+    assert.deepStrictEqual([r5.handles, r5.qty, r5.sel.dropped], [['K', 'ML'], 5, 1]);
+  }
+
+  // (c) catalogue: bound-xref labels, sorted by metric then quantity, text-only layers hidden, nested-only blocks nested
+  {
+    const cf = flatOf(FX.catalogueDxf());
+    const cat = L.catalogue(cf);
+    assert.deepStrictEqual(cat.rows.map(r => [r.label, r.metric, r.qty, r.nested]), [['PAVING TYPE 02', 'area', 400, undefined], ['PAVING TYPE 01', 'area', 150, undefined],
+      ['KERB', 'open_length', 30, undefined], ['TREE', 'count', 3, true], ['Y', 'count', 1, false]]);
+    assert.strictEqual(cat.rows[0].name, 'X$0$Y$0$PAVING TYPE 02', 'the full name is kept');
+    assert.deepStrictEqual(cat.rows[0].signature, { type: 'hatch', pattern: 'AR-HBONE', gradient: false, color: 'aci:4', layer: 'X$0$Y$0$PAVING TYPE 02' });
+    assert.ok(cat.rows.every(r => r.source === 'catalogue' && /^c[0-9a-f]{16}$/.test(r.id)));
+    assert.deepStrictEqual(L.catalogue(cf, { minQty: 200 }).rows.map(r => r.label), ['PAVING TYPE 02']);
+    assert.deepStrictEqual(L.catalogue(cf, { exclude: [[-1, -1, 11, 11]] }).rows.find(r => r.label === 'PAVING TYPE 01').qty, 50, 'excluded boxes');
+    // through preview: an override names the same group by its id; quantity === the selection over its handles
+    const p = L.preview(cf, L.cleanRequest({ source: 'catalogue', overrides: { [cat.rows[3].id]: { nested: false } } }));
+    assert.deepStrictEqual(p.rows.map(r => r.qty), [400, 150, 30, 0, 1]);
+    for (const r of p.rows) assert.strictEqual(r.sel.base, selectionTotals(cf, r.handles, r.metric, { nested: !!r.nested }).base);
+    // the drawing's own catalogue: every group is disjoint (no cross-row duplicate)
+    const lc = L.preview(flat, L.cleanRequest({ source: 'catalogue' }));
+    assert.ok(lc.rows.length >= 8 && lc.rows.every(r => r.cross.count === 0));
+    assert.strictEqual(lc.rows.find(r => r.label === 'LP').qty, E.lp + 1 + E.title.lp, 'the catalogue has no legend box');
+  }
+}
+
 console.log('takeoff ok');
