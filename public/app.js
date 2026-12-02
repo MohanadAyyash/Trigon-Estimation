@@ -1267,6 +1267,7 @@
     // a new source: its own lines, overrides and choices (the exclude areas stay: they belong to the drawing)
     function reset(src) {
       st.src = src; st.rect = null; st.handle = null; st.overrides = {}; st.ui.clear(); st.shown = null;
+      clearTimeout(debounce); debouncing = false;   // a catalogue search (or a bad minimum) waiting belongs to the old source
       catCtl.style.display = src === 'catalogue' ? '' : 'none';
       note.replaceChildren(); msg.replaceChildren(); info.textContent = '';
       showExcl();
@@ -1311,6 +1312,7 @@
           const m = e.status === 400 && /^override for an unknown row: (.+)$/.exec(e.message || '');
           if (m && st.overrides[m[1]]) { delete st.overrides[m[1]]; q = request(); continue; }
           say(t('error') + ': ' + srvMsg(e.message), 'err');
+          el.setAttribute('data-marks', 'error');   // test hook: no new table (the shown one, if any, stays as it was)
           return;
         }
       }

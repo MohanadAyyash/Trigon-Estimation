@@ -22,7 +22,7 @@ Manual measuring and the existing layer / block / selection tools stay as they a
 **Owner request (2026-12-01):** "Can the app pick the items from the legend, find them on the drawing and give their quantities automatically, with the manual option of course?" Answered: DXF first (this batch). Vector PDF and assisted symbol search on scans are later batches.
 
 **What a real owner drawing showed (2026-12-01; the file stays out of the repo, only general facts noted here):**
-- **Size and structure:** a large ASCII DXF of tens of MB, ~28k top-level entities, hundreds of layers, over a thousand blocks, bound xrefs (layer names like `PROJECT$0$XREF SITE PLAN$0$PAVING TYPE 02`), and `$INSUNITS` that does not match the real unit.
+- **Size and structure:** a large ASCII DXF of tens of MB, ~28k top-level entities, hundreds of layers, over a thousand blocks, bound xrefs (layer names like `X$0$Y$0$PAVING TYPE 02`), and `$INSUNITS` that does not match the real unit.
 - **No legend in the DXF at all:** no legend box and no "LEGEND" text anywhere. The legend lives on the printed sheet.
 - **The meaning is in the layer names and hatch patterns instead:** paving types, interlock (ANSI37 / DOTS / BRSTONE hatches), upstand / flush / heel / lay-on-back curbs, planting, and footpath paving (AR-HBONE).
 
@@ -78,7 +78,7 @@ So the same "legend rows" must come from **three sources**, all producing the sa
   - Ties: the closer one; then the one on the reading-direction side.
   - A text with no sample → a row "no sample", shown and not saveable.
   - A sample with no text → row "unnamed sample"; the user can name it.
-  - The pairing is shown; the user can drop or merge rows.
+  - The pairing is shown; the user can drop or merge rows (merge deferred, R15).
 - **Excluded areas:** the legend box itself, plus optional user boxes (title block, details drawn at another scale). Entities whose bbox centre lies inside are excluded.
 - **Unchanged rules:** imported (client BOQ) rows keep the client quantity. Draft only. admin/qs write, everyone can preview. The audit holds a summary only: counts, never coordinates.
 - **Limits and failures:**

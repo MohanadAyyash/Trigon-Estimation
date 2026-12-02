@@ -54,6 +54,7 @@ netsh advfirewall firewall add rule name="Trigon Estimation 3100" dir=in action=
 - **الجدول:** لكل سطر رقم ولون (العناصر المطابقة تظهر بلونه ورقمه على المخطط، والنقر على السطر يكبّر عليها)، وخانة التضمين، ونص الليجند (يمكن تعديله)، والعيّنة (اسم البلوك، أو نقشة التهشير ولونها، أو الطبقة ونوع الخط واللون) مع «مطابقة اللون» و«مطابقة الطبقة»، والقياس (مساحة أو محيط للشكل المغلق)، وعدد العناصر، والكمية ووحدتها، والتحققات (مع شرحها)، وبند القياس.
 - **بند القياس:** البنود المقترحة من نص الليجند تظهر أولاً مع نسبة التطابق، والبند الذي لا تناسب وحدته يُعلَّم. لا يُختار بند تلقائياً. «بند قياس جديد…» ينشئ بنداً من نص السطر.
 - **الحفظ:** «حفظ الأسطر المختارة» يحفظ كل سطر كقياس تحديد بالكمية المعروضة نفسها. إذا تغيّر المخطط منذ المعاينة يُعرض الجدول بالأرقام الجديدة لمراجعتها. إذا احتاج سطر تأكيداً (تكرار، جزء مقيس من قبل، كمية ناقصة، وحدة غير معروفة) تظهر خانات التأكيد على ذلك السطر.
+- **حذف سطر أو جمع سطرين:** لحذف سطر ألغِ علامة «تضمين». لجمع سطرين احفظهما على بند القياس نفسه فتُجمع كميتاهما. دمج الأسطر داخل اللوحة غير متاح بعد.
 - **للقراءة فقط:** على مناقصة معتمدة ولدور المشاهد تعمل المعاينة ولا يظهر الحفظ.
 
 ### تغيير الوحدات
@@ -137,6 +138,7 @@ On a DXF with confirmed units, open the viewer and press Quantities by legend…
 - **The table:** each line has a number and a colour (its matches are drawn in that colour with that number on the drawing; click the line to zoom to them), an Include box, the legend text (editable), the sample (block name; hatch pattern and colour; or layer, linetype and colour) with "match colour" and "match layer", the measure (area or perimeter for a closed outline), the number of elements, the quantity with its unit, the checks (explained) and the take-off row.
 - **Take-off row:** rows suggested from the legend text come first with their match score; a row whose unit does not fit is marked. No row is ever chosen for you. New take-off row… makes a row from the line's text.
 - **Save:** Save the chosen lines saves each line as a selection measurement with exactly the quantity shown. If the drawing changed since the preview, the table is shown again with the fresh numbers to review. If a line needs a confirmation (duplicates, already measured on the row, incomplete, unknown unit), its confirm boxes appear on that line.
+- **Dropping or combining lines:** to drop a line, untick Include. To combine two lines, save both onto the same take-off row: their quantities add up. Merging lines inside the panel is not available yet.
 - **Read only:** on an approved tender, and for viewers, the preview works and Save is not shown.
 
 ### Unit change

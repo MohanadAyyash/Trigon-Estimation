@@ -2237,6 +2237,14 @@ server.listen(0, async () => {
       assert.strictEqual(await page.$eval('#lg-save', b => b.disabled), true, 'Save off while the search waits');
       await page.waitForFunction(() => document.querySelectorAll('#lg-rows tbody tr[data-row]').length === 1);
       assert.strictEqual(previews[previews.length - 1].minQty, 100, 'minimum sent');
+      // a bad minimum keeps Save off for the catalogue; another source starts afresh: Save on with its preview
+      await page.fill('#lg-minqty', 'abc');
+      assert.strictEqual(await page.$eval('#lg-save', b => b.disabled), true, 'a bad minimum: Save off');
+      await page.click('#lg-src-box');
+      await drag([998, 33], [1099, 99]);
+      await page.waitForSelector('#lg-rows tbody tr[data-row="b4"]');
+      await marksDone();
+      assert.strictEqual(await page.$eval('#lg-save', b => b.disabled), false, 'after a source switch: Save on');
       // 8. a sample: the legend's own sample is counted until an exclude area leaves it out
       await page.click('#lg-src-pick');
       await page.locator('#tv-canvas').scrollIntoViewIfNeeded();

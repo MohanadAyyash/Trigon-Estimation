@@ -3529,7 +3529,8 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         assert.strictEqual(man.qty, ms[2].qty); assert.deepStrictEqual(keysOf(man.id), keysOf(ms[2].id));
         await ok(call('DELETE', `measurements/${man.id}`, null, qs), 'delete manual');
       }
-      // audit: one summary entry with counts (never handles or coordinates); no per-measurement entries
+      // audit (R14): one legend_apply entry naming each measurement it created (id, row, metric, confirmed gates), never
+      // handles or coordinates; no per-measurement entries
       assert.deepStrictEqual(audits('legend_apply'), [{ items: 4, measurements: [{ id: ms[0].id, row_id: rNr, metric: 'count', confirmed: [] }, { id: ms[1].id, row_id: rM2, metric: 'area', confirmed: [] },
         { id: ms[2].id, row_id: rM, metric: 'open_length', confirmed: [] }, { id: ms[3].id, row_id: rImp, metric: 'area', confirmed: [] }] }], 'R14: ids and gate names only');
       assert.strictEqual(audits('measure').length, measure0 + 1, 'only the manual selection above wrote a measure entry');
