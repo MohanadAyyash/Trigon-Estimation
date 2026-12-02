@@ -14,6 +14,7 @@ const calib = require('../lib/takeoff/calib.js');
 const manual = require('../lib/takeoff/manual.js');
 const compare = require('../lib/takeoff/compare.js');
 const { selectionBase } = require('../lib/dxf/select.js');   // a selection's base from its total in drawing units
+const legend = require('../lib/takeoff/legend.js');
 
 const MAX_QTY = 1e12;                          // the same cap as an imported or edited row qty (tenders.js MAX)
 const MAX_BYTES = 100 * 1024 * 1024;           // the only route above the 20 MB JSON limit (DXF and PDF)
@@ -348,6 +349,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   // a selection total: never changes a drawing's status (any failure is reported to the caller only)
   const runSelect = (sha, handles, metric, nested) => spawnWorker(SELECT_WORKER, { file: cacheFile(sha), handles, metric, nested: !!nested }, m => m,
     { timeout: 'the selection total timed out', bad: 'bad reply from the selection total', oom: 'the selection is too large to total', stopped: 'the selection total stopped unexpectedly' });
+  // a legend preview (batch 5) in the same worker, on the same cache: rows, matches and totals, or one row's handles
+  const runLegend = (sha, q, f, row) => spawnWorker(SELECT_WORKER, { file: cacheFile(sha), legend: q, f, row, maxHandles: MAX_HANDLES }, m => m,
+    { timeout: 'the legend search timed out', bad: 'bad reply from the legend search', oom: 'the drawing is too large for the legend search', stopped: 'the legend search stopped unexpectedly' });
   async function writeGz(bytes, dest) {
     const tmp = tmpName('.json.gz');
     try { await fsp.writeFile(tmp, Buffer.from(bytes)); } catch (e) { await fsp.unlink(tmp).catch(() => {}); throw e; }
@@ -1233,6 +1237,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     if (sub === 'calibrations' && parts.length >= 3 && parts.length <= 5) return calibrationApi(req, res, parts, d, t, me);
     if (sub === 'units' && parts.length === 3 && method === 'PUT') { need(me, 'admin', 'qs'); mustDraft(t); dxfOnly(); notReplacing(d); notReplaced(d); return setUnits(req, res, d, t, me); }
     if (sub === 'measurements' && parts.length === 3 && method === 'POST') return createMeasurement(req, res, d, t, me);
+    if (sub === 'legend' && parts.length === 4 && (parts[3] === 'preview' || parts[3] === 'handles') && method === 'POST') { need(me, 'admin', 'qs', 'viewer'); dxfOnly(); return legendApi(req, res, d, parts[3]); }
     if (sub === 'replace' && parts.length === 3 && method === 'POST') { need(me, 'admin', 'qs'); mustDraft(t); return upload(req, res, url, t, me, replaceable(d.id)); }
     if (sub === 'compare' && parts.length === 3 && method === 'GET') {
       need(me, 'admin', 'qs', 'viewer');
@@ -1617,9 +1622,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   }
 
   // ---- selections: totals from the full parse cache, in a worker through the parse queue (never on this thread) ----
-  async function totalSelection(sha, handles, metric, nested) {
+  // a job on the parse cache (select worker): `what` names it in a failure; a refusal of the legend request → 400
+  async function cacheJob(sha, run, what) {
     for (let attempt = 0; ; attempt++) {
-      const r = await enqueueJob(() => runSelect(sha, handles, metric, nested));
+      const r = await enqueueJob(run);
       if (r.ok) return r;
       // the cache is missing, unreadable or of another parser version: parse the stored .dxf again, once
       if (r.stale && attempt === 0) {
@@ -1627,9 +1633,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
         await reparse(sha);
         continue;
       }
-      bad('could not total the selection: ' + plain(r.error).slice(0, 300), 409);
+      if (r.bad === true) bad(String(r.error));
+      bad('could not ' + what + ': ' + plain(r.error).slice(0, 300), 409);
     }
   }
+  const totalSelection = (sha, handles, metric, nested) => cacheJob(sha, () => runSelect(sha, handles, metric, nested), 'total the selection');
   // qty = base × (width ?? 1) × (depth ?? 1) × factor with base = Σ in drawing units × f (lengths), × f² (areas), counts as they are
   async function createSelection(res, d, t, me, m) {
     const sel = await totalSelection(d.sha256, m.handles, m.metric, m.nested);
@@ -1676,6 +1684,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
         ...(m.metric === 'count' ? { nested: m.nested, mixed: !!mixed, blocks: sel.blocks } : {}) };
     });
     return reply(res, 200, out);
+  }
+
+  // ---- quantities by legend (batch 5): a read-only preview, every role -------------------------------------------
+  // POST /drawings/:id/legend/preview { source: box|sample|catalogue, rect?, handle?, exclude?, overrides? } → rows with
+  // handles_count, qty / qty_unit (selectionTotals and the confirmed units, as a selection: R3), flags (the selection
+  // gates: incomplete, duplicates within the row, mixed blocks; cross: handles another row also uses; too_many: more
+  // than a selection can hold), handles_sha, signature and label. Never a handle list: POST …/legend/handles with the same
+  // body and `row` gives one row's handles (at most MAX_HANDLES) for highlighting. Runs in the worker on the cache file.
+  async function legendApi(req, res, d, op) {
+    const b = await ctx.readBody(req);
+    let q;
+    try { q = legend.cleanRequest(b, { withRow: op === 'handles' }); } catch (e) { if (e.legend) bad(e.message); throw e; }
+    if (d.status !== 'ready') bad(`drawing is ${d.status}: nothing to measure yet`, 409);
+    if (d.units === null) bad('confirm the drawing units first', 409);
+    canMeasure(d);
+    const f = UNIT_TO_M[d.units];
+    const { row, ...req2 } = q;
+    const r = await cacheJob(d.sha256, () => runLegend(d.sha256, req2, f, op === 'handles' ? row : undefined), 'search the drawing');
+    if (op === 'handles') return reply(res, 200, { row: r.row, count: r.count, handles: r.handles, truncated: r.truncated });
+    const rows = r.rows.map(x => {
+      if (!x.sample) return { ...x, handles_count: 0, qty: null, qty_unit: null, flags: null };
+      const { totals, cross, ...rest } = x, g = selectionGates(totals);
+      return { ...rest, used: totals.used, qty_unit: legend.QTY_UNIT[x.metric],
+        flags: { incomplete: g.incomplete, dropped: totals.dropped, area_null: totals.area_null, approx: totals.approx, duplicates: g.duplicates, mixed: g.mixed,
+          cross_duplicates: cross.count, cross_rows: cross.rows, too_many: x.handles_count > MAX_HANDLES, empty: !totals.used } };
+    });
+    const extra = q.source === 'catalogue' ? { groups: r.groups, hidden: r.hidden, truncated: r.truncated } : {};
+    return reply(res, 200, { source: q.source, units: d.units, max_rows: legend.MAX_ROWS, rows, ...extra });
   }
 
   // GET /api/measurements/:id/handles: a selection's handles, for the viewer to highlight

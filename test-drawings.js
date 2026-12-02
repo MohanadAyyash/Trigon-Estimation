@@ -3243,6 +3243,82 @@ INSERT INTO measurements(drawing_id,tender_id,tool,metric,qty,qty_unit,calibrati
         copied: [null], pendingTender: false, list: [[1, 5, null], [2, 20, null]], report: 200, cal: 'page calibration · not verified',
       }, 'the batch-3 database upgrades and reads as before: ' + m.stdout);
     }
+    // ---- batch 5 Task 2: quantities by legend, read-only preview (box / sample / catalogue) and one row's handles ----------
+    {
+      const FX = require('./test/fixtures/make-legend.js'), E = FX.LEGEND_EXPECT, crypto = require('crypto');
+      const ok = async (p, msg) => { const r = await p; assert.strictEqual(r.s, 200, `${msg}: ${r.s} ${JSON.stringify(r.j)}`); return r.j; };
+      const TL = (await ok(call('POST', 'tenders', { title: 'Test Legend Road', kind: 'rta' }, qs), 'legend tender')).id;
+      const up = await upload(TL, 'Legend plan', Buffer.from(FX.legendDxf(5)), qs);
+      assert.strictEqual(up.s, 202); const DL = up.j.id;
+      assert.strictEqual((await waitDone(DL, qs)).status, 'ready');
+      const prev = (b, ck = viewer, did = DL) => call('POST', `drawings/${did}/legend/preview`, b, ck);
+      const BOX = { source: 'box', rect: FX.LEGEND_RECT, exclude: [FX.TITLE_RECT] };
+      // the drawing's units must be confirmed (as for any DXF quantity)
+      let r = await prev(BOX);
+      assert.strictEqual(r.s, 409); assert.strictEqual(r.j.error, 'confirm the drawing units first');
+      await ok(call('PUT', `drawings/${DL}/units`, { units: 'cm' }, qs), 'units');
+      assert.strictEqual((await prev(BOX, '')).s, 401, 'signed in only');
+      // every role can preview; quantities in m / m2 / nr from the confirmed units (cm)
+      const p = await ok(prev(BOX), 'viewer preview');
+      assert.deepStrictEqual([p.source, p.units, p.max_rows], ['box', 'cm', 200]);
+      const row = id => p.rows.find(x => x.id === id);
+      const nearR = (a, b, msg) => assert.ok(Math.abs(a - b) <= 1e-12 * Math.max(1, Math.abs(b)), `${msg}: expected ≈${b}, got ${a}`);
+      assert.deepStrictEqual(p.rows.map(x => [x.id, x.status, x.label, x.metric || null, x.qty_unit, x.handles_count]), [['b1', 'no_sample', 'LEGEND', null, null, 0],
+        ['b2', 'paired', 'LIGHT POLE', 'count', 'nr', 3], ['b3', 'paired', 'CONCRETE PAVING', 'area', 'm2', 2], ['b4', 'paired', 'KERB', 'open_length', 'm', 2],
+        ['b5', 'paired', 'KERB RED', 'open_length', 'm', 1], ['b6', 'paired', 'أسفلت طرق', 'area', 'm2', 2], ['b7', 'unnamed', 'MH', 'count', 'nr', 2]]);
+      assert.strictEqual(row('b2').qty, E.lp); nearR(row('b3').qty, E.conc * 1e-4, 'conc m2'); nearR(row('b4').qty, E.kerb * 0.01, 'kerb m'); nearR(row('b6').qty, E.asphalt * 1e-4, 'asphalt m2');
+      assert.deepStrictEqual(row('b3').signature, { type: 'hatch', pattern: 'AR-CONC', gradient: false, color: 'aci:8', layer: 'HATCH-CONC' });
+      assert.deepStrictEqual(row('b3').flags, { incomplete: false, dropped: 0, area_null: 0, approx: 0, duplicates: 0, mixed: null, cross_duplicates: 0, cross_rows: [], too_many: false, empty: false });
+      assert.strictEqual(row('b3').handles_sha, crypto.createHash('sha256').update(['H1', 'H2'].join('\n')).digest('hex'), 'sha256 of the sorted handles');
+      assert.ok(p.rows.every(x => !('handles' in x) && !('totals' in x)), 'never a handle list in the preview');
+      assert.deepStrictEqual(row('b1').flags, null);
+      // a handle matched by two rows is flagged on both
+      const lo = await ok(prev({ ...BOX, overrides: { b4: { signature: { layer: 'KERB', linetype: 'DASHED' } } } }, qs), 'loosened');
+      assert.deepStrictEqual(lo.rows.filter(x => x.flags && x.flags.cross_duplicates).map(x => [x.id, x.flags.cross_duplicates, x.flags.cross_rows]), [['b4', 1, ['b5']], ['b5', 1, ['b4']]]);
+      // a sample pick; the catalogue
+      const sp = await ok(prev({ source: 'sample', handle: 'H2', exclude: [FX.LEGEND_RECT, FX.TITLE_RECT] }, admin), 'sample');
+      assert.deepStrictEqual(sp.rows.map(x => [x.id, x.source, x.label, x.qty_unit, x.handles_count]), [['s1', 'sample', 'HATCH-CONC', 'm2', 2]]);
+      const ct = await ok(prev({ source: 'catalogue' }), 'catalogue');
+      assert.ok(ct.rows.length > 5 && ct.groups >= ct.rows.length && ct.truncated === 0 && ct.rows.every(x => x.source === 'catalogue'));
+      // refusals: the request (400), unknown handle (400), a pending replacement (409)
+      for (const [b, msg] of [[{}, /source/], [{ source: 'box' }, /rect/], [{ source: 'sample', handle: 'NOPE' }, /element not found/], [{ ...BOX, overrides: { b9: {} } }, /unknown row/],
+        [{ ...BOX, row: 'b2' }, /unknown field: row/]]) {
+        r = await prev(b);
+        assert.strictEqual(r.s, 400, JSON.stringify(b)); assert.match(r.j.error, msg);
+      }
+      // one row's handles, for highlighting (same body + row)
+      const hs = (b, ck = viewer) => call('POST', `drawings/${DL}/legend/handles`, b, ck);
+      assert.deepStrictEqual(await ok(hs({ ...BOX, row: 'b3' }), 'handles'), { row: 'b3', count: 2, handles: ['H1', 'H2'], truncated: false });
+      r = await hs({ ...BOX, row: 'b1' }); assert.strictEqual(r.s, 200); assert.deepStrictEqual(r.j.handles, [], 'a text without a sample has none');
+      r = await hs({ ...BOX, row: 'zz' }); assert.strictEqual(r.s, 400); assert.match(r.j.error, /row not found/);
+      r = await hs(BOX); assert.strictEqual(r.s, 400); assert.match(r.j.error, /row must be/);
+      // preview quantity === the existing selection measurement over the same handles
+      const rowM2 = (await ok(call('POST', `tenders/${TL}/rows`, { description: 'Concrete paving', unit: 'm2' }, qs), 'row')).id;
+      const rowM = (await ok(call('POST', `tenders/${TL}/rows`, { description: 'Kerb', unit: 'm' }, qs), 'row')).id;
+      for (const [id, rid] of [['b3', rowM2], ['b4', rowM], ['b6', rowM2]]) {
+        const h = (await ok(hs({ ...BOX, row: id }), 'handles ' + id)).handles;
+        const m = await ok(call('POST', `drawings/${DL}/measurements`, { tool: 'dxf_selection', row_id: rid, handles: h, metric: row(id).metric, confirm_overlap: true }, qs), 'measure ' + id);
+        assert.strictEqual(m.qty, row(id).qty, id + ': the same number'); assert.strictEqual(m.handles_count, row(id).used);
+      }
+      // read only: works on an approved tender (no write)
+      db.prepare("UPDATE tenders SET status='approved' WHERE id=?").run(TL);
+      assert.strictEqual((await prev(BOX)).s, 200, 'preview on an approved tender');
+      db.prepare("UPDATE tenders SET status='draft' WHERE id=?").run(TL);
+      // a DXF that is a pending replacement / has one: the canMeasure guards
+      const pend = Number(db.prepare("INSERT INTO drawings(tender_id,kind,name,sha256,bytes,status,units,pending,replaces_id,created) VALUES(?,'dxf','v2',?,1,'ready','cm',1,?,'x')").run(TL, up.j.sha256 || db.prepare('SELECT sha256 FROM drawings WHERE id=?').get(DL).sha256, DL).lastInsertRowid);
+      r = await prev(BOX); assert.strictEqual(r.s, 409); assert.match(r.j.error, /a replacement is pending/);
+      r = await prev(BOX, viewer, pend); assert.strictEqual(r.s, 409); assert.match(r.j.error, /pending replacement/);
+      db.prepare('DELETE FROM drawings WHERE id=?').run(pend);
+      // a catalogue of bound-xref names: labelled by the last $0$ segment, sorted by quantity, text-only layers hidden
+      const uc = await upload(TL, 'Xref plan', Buffer.from(FX.catalogueDxf()), qs);
+      assert.strictEqual((await waitDone(uc.j.id, qs)).status, 'ready');
+      await ok(call('PUT', `drawings/${uc.j.id}/units`, { units: 'm' }, qs), 'units m');
+      const xc = await ok(prev({ source: 'catalogue' }, viewer, uc.j.id), 'xref catalogue');
+      assert.deepStrictEqual(xc.rows.map(x => [x.label, x.name, x.qty, x.qty_unit]), [['PAVING TYPE 02', 'X$0$Y$0$PAVING TYPE 02', 400, 'm2'], ['PAVING TYPE 01', 'X$0$Y$0$PAVING TYPE 01', 150, 'm2'],
+        ['KERB', 'X$0$Y$0$KERB', 30, 'm'], ['TREE', 'X$0$Y$0$TREE', 3, 'nr'], ['Y', 'X$0$Y', 1, 'nr']]);
+      assert.ok(!xc.rows.some(x => /NOTES/.test(x.name)), 'the text-only layer is hidden');
+      assert.strictEqual(xc.rows[3].nested, true, 'TREE is only nested in the bound xref: counted nested');
+    }
     // ---- restart while parsing: a drawing left 'parsing' is parsed again on start --------------------------
     {
       const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'est-drawings-restart-'));
