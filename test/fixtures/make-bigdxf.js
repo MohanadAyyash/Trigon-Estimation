@@ -5,9 +5,10 @@
 // ("SITE$0$…", about 300 layers), at georeferenced coordinates (500,000; 2,700,000 m), in mm steps; blocks mostly turned
 // by multiples of 90°, some by odd angles. Deterministic (seeded).
 //
-//   bigDxf(scale = 1) -> string   scale < 1 gives fewer top-level inserts (a smaller drawing of the same shape)
+//   bigDxf(scale = 1, meta) -> string   scale < 1 gives fewer top-level inserts (a smaller drawing of the same shape); meta
+//     (an object, optional) gets { hatch: { handle, corner: [x, y] } }: the first hatch and its first corner, exactly as written
 'use strict';
-function bigDxf(scale) {
+function bigDxf(scale, meta) {
   const k = scale > 0 ? scale : 1;
   let seed = 12345;
   // in steps of 0.001 (mm), as drawn coordinates usually are
@@ -62,7 +63,9 @@ function bigDxf(scale) {
   const W = GRID * STEP;
   for (let i = 0; i < HATCHES; i++) {
     const x = X0 + rnd() * W, y = Y0 + rnd() * W, s = 5 + rnd() * 20;
-    p(0, 'HATCH'); p(5, H()); p(8, 'SITE$0$G-HATCH'); p(10, 0); p(20, 0); p(30, 0); p(210, 0); p(220, 0); p(230, 1); p(2, 'SOLID'); p(70, 1); p(71, 0); p(91, 2);
+    const hh = H();
+    if (i === 0 && meta) meta.hatch = { handle: hh, corner: [Math.round(x * 1e6) / 1e6, Math.round(y * 1e6) / 1e6] };
+    p(0, 'HATCH'); p(5, hh); p(8, 'SITE$0$G-HATCH'); p(10, 0); p(20, 0); p(30, 0); p(210, 0); p(220, 0); p(230, 1); p(2, 'SOLID'); p(70, 1); p(71, 0); p(91, 2);
     for (const [a, b, w] of [[x, y, s], [x + s / 4, y + s / 4, s / 2]]) {
       p(92, 3); p(72, 0); p(73, 1); p(93, 4);
       for (const [u, v] of [[a, b], [a + w, b], [a + w, b + w], [a, b + w]]) { p(10, u); p(20, v); }

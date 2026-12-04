@@ -12,7 +12,8 @@
 // half a pixel is one point, and a marker is drawn once per pixel; zoomed in, everything is drawn in full. Hover outline,
 // snap marker and rubber band are drawn over the base. opts.grid / opts.underGrid: TV.buildGrid of R / opts.under, when
 // built already (the decode worker); else built here.
-// window.__tvLastFrameMs = the last frame's duration (test hook). destroy() removes every listener; when alive() turns
+// window.__tvLastFrameMs = the last frame's duration, window.__tvPaint = { first, done }: when the drawing first showed
+// (part of it) and first was complete (performance.now(); test hooks). destroy() removes every listener; when alive() turns
 // false (the page changed), the next frame destroys the viewer. whenIdle() -> Promise once nothing is drawing, no exact
 // vertex is on its way and no click waits for one (tests).
 // Snap (R7): TV.snap gives the nearest target from the display file; its exact coordinates come from opts.vertices(slots)
@@ -65,6 +66,7 @@ function layerColor(aci) {
 function create(canvas, R, opts) {
   const TV = window.TV, o = opts || {}, n = R.n;
   window.__tvCreated = (window.__tvCreated || 0) + 1;   // test hook: engines created
+  const paints = window.__tvPaint = { first: 0, done: 0 };   // test hook: when the drawing first showed (part of it) and first was complete
   const G = o.grid || TV.buildGrid(R);
   const layerOn = new Uint8Array(R.layers.length);
   R.layers.forEach((l, i) => { layerOn[i] = l.off || l.frozen ? 0 : 1; });
@@ -262,7 +264,8 @@ function create(canvas, R, opts) {
       baseDirty = false;
       pass = makePass(back.getContext('2d'), view0(), dpr, true); passView = { ...V }; passT0 = t0;
     }
-    if (pass && pass.step(BUDGET_MS)) { pass = null; [front, back] = [back, front]; frontView = passView; }
+    if (pass && pass.step(BUDGET_MS)) { pass = null; [front, back] = [back, front]; frontView = passView; if (!paints.done) paints.done = performance.now(); }
+    if (!paints.first) paints.first = performance.now();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     if (!pass) ctx.drawImage(front, 0, 0);
     else if (frontView && t0 - passT0 < SHOW_OLD_MS) {   // the last complete base, moved to the current view
@@ -276,7 +279,7 @@ function create(canvas, R, opts) {
       const w = mouse ? TV.toWorld(V, mouse[0], mouse[1]) : null;
       const h = w && !drag ? TV.hitTest(G, R, w[0], w[1], tol(CLICK_PX), layerOn) : -1;
       snapPt = w && snapOn && !drag ? TV.snap(G, R, w[0], w[1], tol(SNAP_PX), layerOn, exact) : null;
-      if (snapPt && snapPt.slots) want(snapPt.slots).then(() => { moved = true; schedule(); }, () => { /* the click asks again and says why */ });
+      if (snapPt && snapPt.slots) want(snapPt.slots).catch(() => { /* the click asks again and says why */ });
       if (h !== hover) { hover = h; if (o.onHover) o.onHover(hover); }
     }
     if (hover >= 0 && layerOn[R.layer[hover]]) {
@@ -320,7 +323,7 @@ function create(canvas, R, opts) {
         if (!Array.isArray(list) || list.length !== need.length) throw new Error('exact vertices: unexpected reply');
         if (vcache.size > VCACHE_MAX) vcache.clear();
         need.forEach((q, j) => vcache.set(q, list[j]));
-      }).finally(() => { for (const q of need) vflight.delete(q); settle(); });
+      }).finally(() => { for (const q of need) vflight.delete(q); moved = true; schedule(); });   // the snap again, with them (idle after that frame)
       for (const q of need) vflight.set(q, p);
       waits.push(p);
     }
