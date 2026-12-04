@@ -173,7 +173,7 @@ server.listen(0, async () => {
     assert.strictEqual(d.header.insunits, 4);
     assert.strictEqual(d.ignored.XLINE, 1, 'ignored entity types are reported');
     assert.ok(Array.isArray(d.warnings));
-    assert.deepStrictEqual(dirFiles(), [d.sha256 + '.dxf', d.sha256 + '.json.gz', d.sha256 + '.render.bin.gz', d.sha256 + '.summary.json.gz']);
+    assert.deepStrictEqual(dirFiles(), [d.sha256 + '.dxf', d.sha256 + '.json.gz', d.sha256 + '.render.bin.gz', d.sha256 + '.summary.json.gz', d.sha256 + '.vertices.bin']);
     // the cache holds flat entries without codes
     const cache = JSON.parse(require('zlib').gunzipSync(fs.readFileSync(path.join(DDIR, d.sha256 + '.json.gz'))));
     assert.deepStrictEqual(Object.keys(cache).sort(), ['flat', 'header', 'ignored', 'layers', 'version', 'warnings']);
@@ -234,10 +234,28 @@ server.listen(0, async () => {
       assert.ok(r1.b.equals(fs.readFileSync(rf)), 'the stored gz bytes as they are');
       assert.strictEqual(Number(r1.h['content-length']), r1.b.length);
       const raw = zlib.gunzipSync(r1.b), header = JSON.parse(raw.subarray(4, 4 + raw.readUInt32LE(0)).toString('utf8'));
-      assert.strictEqual(header.version, 3);
-      assert.deepStrictEqual(header.handles, cache.flat.map(f => f.handle), 'one entity per cache entry, same order');
+      assert.strictEqual(header.version, 4);
+      const TV = require('./public/viewer/core.js'), R = TV.decodeRender(raw.buffer, raw.byteOffset, raw.length);
+      assert.deepStrictEqual(R.handles, cache.flat.map(f => f.handle), 'one entity per cache entry, same order');
       assert.ok(header.layers.some(l => l.name === 'أسفلت'), 'Arabic layer name round-trips');
       assert.deepStrictEqual(header.blocks, ['MH1']);
+      // the exact vertices, a few at a time: GET /drawings/:id/vertices?tag=<the display file's ETag>&q=<slots> (any reader)
+      {
+        const vf = path.join(DDIR, d.sha256 + '.vertices.bin');
+        assert.strictEqual(fs.statSync(vf).size, 16 * R.nvx, 'the vertex file: 16 bytes per true vertex');
+        const vq = (q, ck = viewer, tag = r1.h.etag) => call('GET', `drawings/${id}/vertices?tag=${encodeURIComponent(tag)}&q=${q}`, null, ck);
+        const k2 = R.handles.indexOf('K2'), k1 = R.handles.indexOf('K1');
+        const v = await vq(`${R.vxs[k2] + 1},${R.vxs[k2]}`);
+        assert.strictEqual(v.s, 200, JSON.stringify(v.j)); assert.deepStrictEqual(v.j, { vertices: [[3000, 4000], [0, 0]] }, 'K2 ends, exact, in the order asked');
+        assert.deepStrictEqual((await vq([0, 1, 2, 3].map(k => R.vxs[k1] + k).join(','), qs)).j.vertices, sq(0, 0, 1000), 'K1 corners');
+        const all = await vq(Array.from({ length: R.nvx }, (_, k) => k).join(','));
+        assert.strictEqual(all.j.vertices.length, R.nvx);
+        for (const [q, want] of [[R.nvx, 400], ['1,x', 400], ['', 400], ['-1', 400], [Array(257).fill(0).join(','), 400]]) assert.strictEqual((await vq(q)).s, want, 'q=' + String(q).slice(0, 20));
+        const stale = await vq(0, viewer, `"${d.sha256}-1"`);
+        assert.strictEqual(stale.s, 409); assert.match(stale.j.error, /open the viewer again/);
+        assert.strictEqual((await vq(0, '')).s, 401);
+        assert.strictEqual((await call('GET', `drawings/99999/vertices?tag=x&q=0`, null, viewer)).s, 404);
+      }
       const r2 = await getRaw(`drawings/${id}/render`, qs, { 'If-None-Match': r1.h.etag });
       assert.strictEqual(r2.s, 304); assert.strictEqual(r2.b.length, 0); assert.strictEqual(r2.h.etag, r1.h.etag); assert.strictEqual(r2.h['cache-control'], 'private, no-cache');
       assert.strictEqual((await getRaw(`drawings/${id}/render`, qs, { 'If-None-Match': '"other", ' + r1.h.etag })).s, 304, 'a list of tags');
@@ -263,6 +281,12 @@ server.listen(0, async () => {
       const r3 = await getRaw(`drawings/${id}/render`, qs);
       assert.strictEqual(r3.s, 200, r3.b.toString()); assert.strictEqual(w.started - started, 1, 'one re-parse');
       assert.ok(fs.existsSync(rf)); assert.ok(zlib.gunzipSync(r3.b).equals(raw), 'the same display file');
+      // the vertex file alone missing: parsed again as well
+      const vfile = path.join(DDIR, d.sha256 + '.vertices.bin'), vbytes = fs.readFileSync(vfile);
+      fs.unlinkSync(vfile); ctx.drawings._summaries().clear();
+      const r4 = await getRaw(`drawings/${id}/render`, qs);
+      assert.strictEqual(r4.s, 200); assert.strictEqual(w.started - started, 2, 'one more re-parse');
+      assert.ok(fs.readFileSync(vfile).equals(vbytes), 'the same vertex file');
       // a display file that cannot be built (cap lowered for the test) never blocks the quantities: ready, layers with
       // numbers; GET render → 409 with the reason, recorded in the summary, and no re-parse however often it is asked
       process.env.DRAWINGS_RENDER_MAX_POINTS = '3';
@@ -271,6 +295,7 @@ server.listen(0, async () => {
       delete process.env.DRAWINGS_RENDER_MAX_POINTS;
       assert.strictEqual(db2.status, 'ready', db2.error);
       assert.ok(!fs.existsSync(path.join(DDIR, db2.sha256 + '.render.bin.gz')), 'no display file');
+      assert.ok(!fs.existsSync(path.join(DDIR, db2.sha256 + '.vertices.bin')), 'no vertex file');
       const sm = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(DDIR, db2.sha256 + '.summary.json.gz'))));
       assert.deepStrictEqual(sm.render, { ok: false, error: 'drawing too large to display' });
       assert.strictEqual((await call('PUT', `drawings/${big.j.id}/units`, { units: 'mm' }, qs)).s, 200);
@@ -388,7 +413,7 @@ server.listen(0, async () => {
       assert.strictEqual(again.s, 200, JSON.stringify(again.j));
       assert.deepStrictEqual(again.j.layers, before.layers, 'the rebuilt summary gives the same totals');
       assert.strictEqual(w.started - started, 1, 'rebuilt by one parse');
-      assert.ok(fs.existsSync(path.join(DDIR, sha1 + '.summary.json.gz')) && fs.existsSync(path.join(DDIR, sha1 + '.json.gz')) && fs.existsSync(path.join(DDIR, sha1 + '.render.bin.gz')), 'all caches rewritten');
+      assert.ok(fs.existsSync(path.join(DDIR, sha1 + '.summary.json.gz')) && fs.existsSync(path.join(DDIR, sha1 + '.json.gz')) && fs.existsSync(path.join(DDIR, sha1 + '.render.bin.gz')) && fs.existsSync(path.join(DDIR, sha1 + '.vertices.bin')), 'all caches rewritten');
       // the .dxf is gone as well: the old 409, and no worker starts, however often it is asked
       const id2 = await up('rebuild gone', FIXTURE.replace('NOTE', 'NOTE-GONE')), sha2 = shaOf(id2);
       rm(sha2, '.summary.json.gz', '.json.gz', '.dxf'); ctx.drawings._summaries().clear();

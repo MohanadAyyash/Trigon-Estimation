@@ -1,8 +1,10 @@
-// Drawing viewer core: pure functions over the display file (lib/dxf/render.js, version 3), no DOM, no Node APIs.
-// Loaded as a plain script in the browser (window.TV) and with require() in Node (tests).
+// Drawing viewer core: pure functions over the display file (lib/dxf/render.js, version 4), no DOM, no Node APIs.
+// Loaded as a plain script in the browser (window.TV), in the decode worker (public/viewer/decode-worker.js) and with
+// require() in Node (tests).
 //
 // Coordinates:
-//   world  = the drawing's own coordinates (drawing units); an entity's point k is eo[2i] + pts[2k] (Float64 math).
+//   world  = the drawing's own coordinates (drawing units); an entity's point k is eo[2i] + pts[2k] (Float64 math), within
+//            q / 2 (header.q) plus the Float32 rounding of pts of the true point; exact vertices come from the vertex file.
 //   local  = world − origin (the header origin, the drawing's bbox min), Float64; the view, the grid and every distance
 //            work in local coordinates so screen math stays stable at georeferenced values (500,000 / 2,700,000 m).
 //   screen = (local x · scale + tx, −local y · scale + ty), CSS pixels.
@@ -13,14 +15,17 @@
 // Display data is approximate (Float32, arcs as chords): previewTotal is for display only, never a saved quantity.
 'use strict';
 (function () {
-const VERSION = 3;
+const VERSION = 4;
 const KIND_OPEN = 0, KIND_CLOSED = 1, KIND_INSERT = 2, KIND_DROPPED = 4, KIND_NESTED = 5;
 const LE = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 // ---- display file ----
-// decodeRender(arrayBuffer, byteOffset = 0, byteLength = rest) -> R with typed-array views on the given buffer (copies
-// only a section whose offset is not aligned for its type, or on a big-endian machine)
-function decodeRender(ab, byteOffset, byteLength) {
+// decodeRaw(arrayBuffer, byteOffset = 0, byteLength = rest) -> a plain object (typed arrays, the header, the handles as one
+// string) that can be posted from a Web Worker (public/viewer/decode-worker.js); hydrate(that) -> R adds R.handle(i) and
+// R.handles (built on first use). decodeRender = hydrate(decodeRaw(...)). The typed arrays are views on the given buffer
+// (a section whose offset is not aligned for its type is copied, and everything on a big-endian machine); eo (Float64,
+// each entity's own origin, decoded) and vxs (each entity's first slot in the exact vertex file) are new arrays.
+function decodeRaw(ab, byteOffset, byteLength) {
   const base = byteOffset || 0, size = byteLength === undefined ? ab.byteLength - base : byteLength;
   const bad = why => new Error('invalid display file: ' + why);
   if (size < 4) throw bad('too short');
@@ -30,11 +35,14 @@ function decodeRender(ab, byteOffset, byteLength) {
   let header;
   try { header = JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(ab, base + 4, hl))); } catch (e) { throw bad('header'); }
   if (!header || header.version !== VERSION) throw bad('version ' + (header && header.version) + ', expected ' + VERSION);
-  if (!Array.isArray(header.handles) || !Array.isArray(header.layers) || !Array.isArray(header.origin)) throw bad('header fields');
-  const n = header.handles.length;
+  if (!Array.isArray(header.layers) || !Array.isArray(header.origin) || !Array.isArray(header.bbox)) throw bad('header fields');
+  const n = header.n, P = header.pool, A = header.anchors, HB = header.hbytes, q = header.q;
+  if (![n, P, A, HB].every(v => Number.isInteger(v) && v >= 0) || !(q > 0)) throw bad('header fields');
   const up = (v, m) => Math.ceil(v / m) * m;
-  const oIdx = up(4 + hl, 4), oKind = oIdx + 12 * n, oBlock = up(oKind + n, 4), oF64 = up(oBlock + 4 * n, 8), oPts = oF64 + 32 * n;
-  if (oPts > size) throw bad('size');
+  const oIdx = up(4 + hl, 4);
+  const oKind = oIdx + 12 * n, oBlock = up(oKind + 2 * n, 4), oF64 = up(oBlock + 4 * n, 8);
+  const oAnc = oF64 + 16 * n, oOff = oAnc + 16 * A, oPts = oOff + 8 * n, oVtx = oPts + 8 * P, oHnd = oVtx + P;
+  if (oHnd + HB !== size) throw bad('size');
   const view = (T, off, len, get) => {
     const abs = base + off;
     if (LE && abs % T.BYTES_PER_ELEMENT === 0) return new T(ab, abs, len);
@@ -43,36 +51,48 @@ function decodeRender(ab, byteOffset, byteLength) {
     for (let k = 0; k < len; k++) a[k] = get(off + k * T.BYTES_PER_ELEMENT);
     return a;
   };
-  const u32 = o => dv.getUint32(o, true), f64 = o => dv.getFloat64(o, true), f32 = o => dv.getFloat32(o, true);
+  const u32 = o => dv.getUint32(o, true), i32 = o => dv.getInt32(o, true), f64 = o => dv.getFloat64(o, true), f32 = o => dv.getFloat32(o, true);
   const R = {
-    header, version: header.version, origin: header.origin, bbox: header.bbox, layers: header.layers, handles: header.handles,
-    blocks: header.blocks || [], n,
+    header, version: header.version, origin: header.origin, bbox: header.bbox, layers: header.layers, blocks: header.blocks || [], n,
     layer: view(Uint32Array, oIdx, n, u32), start: view(Uint32Array, oIdx + 4 * n, n, u32), count: view(Uint32Array, oIdx + 8 * n, n, u32),
     kind: new Uint8Array(ab, base + oKind, n), block: view(Uint32Array, oBlock, n, u32),
-    len: view(Float64Array, oF64, n, f64), area: view(Float64Array, oF64 + 8 * n, n, f64), eo: view(Float64Array, oF64 + 16 * n, 2 * n, f64),
+    len: view(Float64Array, oF64, n, f64), area: view(Float64Array, oF64 + 8 * n, n, f64),
+    pts: view(Float32Array, oPts, 2 * P, f32), vtx: new Uint8Array(ab, base + oVtx, P),
   };
-  // the points: N = Σ count (entities in order, back to back); per point Float32 x, y, then one vtx byte each; padding to 8;
-  // Float64 vx: the exact (x, y) of each vtx 1 point. vxs[i] = the vx slot of entity i's first vtx 1 point.
-  let N = 0;
-  for (let i = 0; i < n; i++) {
-    if (R.start[i] !== N) throw bad('entity ' + i + ' points out of order');
-    if (R.layer[i] >= R.layers.length) throw bad('entity ' + i + ' layer out of range');
-    N += R.count[i];
-  }
-  const oVtx = oPts + 8 * N, oVx = up(oVtx + N, 8);
-  if (oVx > size) throw bad('size');
-  R.vtx = new Uint8Array(ab, base + oVtx, N);
+  const anchor = new Uint8Array(ab, base + oKind + n, n), anc = view(Float64Array, oAnc, 2 * A, f64), off = view(Int32Array, oOff, 2 * n, i32);
+  // own origins; slots in the vertex file
+  R.eo = new Float64Array(2 * n);
   R.vxs = new Uint32Array(n);
-  let V = 0;
-  for (let i = 0, k = 0; i < n; i++) {
+  let a = -1, ax = header.origin[0], ay = header.origin[1], V = 0;
+  for (let i = 0; i < n; i++) {
+    if (R.layer[i] >= R.layers.length) throw bad('entity ' + i + ' layer out of range');
+    const s = R.start[i], c = R.count[i];
+    if (s + c > P) throw bad('entity ' + i + ' points out of range');
+    if (anchor[i]) { if (++a >= A) throw bad('anchors'); ax = anc[2 * a]; ay = anc[2 * a + 1]; R.eo[2 * i] = ax; R.eo[2 * i + 1] = ay; }
+    else { R.eo[2 * i] = ax + q * off[2 * i]; R.eo[2 * i + 1] = ay + q * off[2 * i + 1]; }
     R.vxs[i] = V;
-    for (const e = k + R.count[i]; k < e; k++) if (R.vtx[k]) V++;
+    for (let k = s, e = s + c; k < e; k++) V += R.vtx[k];
   }
-  if (size !== oVx + 16 * V) throw bad('size');
-  R.pts = view(Float32Array, oPts, 2 * N, f32);
-  R.vx = view(Float64Array, oVx, 2 * V, f64);
+  if (a + 1 !== A) throw bad('anchors');
+  R.nvx = V;
+  R.handleText = HB ? new TextDecoder('utf-8').decode(new Uint8Array(ab, base + oHnd, HB)) : '';
+  R.handleOff = new Uint32Array(n + 1);
+  for (let i = 0, p = 0; i < n; i++) {
+    const e = i === n - 1 ? R.handleText.length : R.handleText.indexOf('\n', p);
+    if (e < 0) throw bad('handles');
+    R.handleOff[i + 1] = e + 1; p = e + 1;
+  }
+  if (n && R.handleOff[n] !== R.handleText.length + 1) throw bad('handles');
   return R;
 }
+// R.handle(i): entity i's handle (no array of n strings is built); R.handles: every handle (built on first use)
+function hydrate(R) {
+  R.handle = i => R.handleText.slice(R.handleOff[i], R.handleOff[i + 1] - 1);
+  let list = null;
+  Object.defineProperty(R, 'handles', { configurable: true, enumerable: false, get: () => list || (list = R.n ? R.handleText.split('\n') : []) });
+  return R;
+}
+const decodeRender = (ab, byteOffset, byteLength) => hydrate(decodeRaw(ab, byteOffset, byteLength));
 
 // ---- view ----
 function makeView(bbox, width, height, origin) {
@@ -267,47 +287,57 @@ function boxSelect(G, R, rect, mode, layerOn) {
 
 // the nearest true vertex ('end': vtx 1, or a marker / text anchor) or straight-segment midpoint ('mid': two consecutive
 // vtx 1 points) within tol, in world coordinates; an endpoint wins a tie. An arc's tessellation point or a sampled run's
-// inner point (vtx 0) is never a target, nor is a chord next to one. Coordinates come from the exact Float64 vx, so a
-// snapped vertex (and a midpoint) is exact however long or far out its entity is.
-function snap(G, R, wx, wy, tol, layerOn) {
-  const px = wx - G.ox, py = wy - G.oy, bb = G.bb, t2 = tol * tol, p = R.pts, v = R.vtx, X = R.vx;
+// inner point (vtx 0) is never a target, nor is a chord next to one. The nearest is found on the display points; its
+// coordinates come from exact(slot) -> [x, y] (the exact vertex file, GET /drawings/:id/vertices; slot = R.vxs[i] + the
+// vertex's number within its entity), so a snapped vertex (and a midpoint) is exact however long or far out its entity
+// is. A slot exact() does not know yet (or no exact given): the display coordinates, and slots = the slots still needed
+// ({ x, y, kind, slots }); ask for those and snap again. exact defaults to R.exact (tests set it from the vertex file).
+function snap(G, R, wx, wy, tol, layerOn, exact) {
+  exact = exact || R.exact;
+  const px = wx - G.ox, py = wy - G.oy, bb = G.bb, t2 = tol * tol, p = R.pts, v = R.vtx;
   let best = null, bestD = Infinity;
-  const consider = (x, y, kind) => {   // world x, y
-    const dx = x - G.ox - px, dy = y - G.oy - py, d2 = dx * dx + dy * dy;
-    if (d2 <= t2 && (d2 < bestD || (d2 === bestD && kind === 'end' && best.kind === 'mid'))) { bestD = d2; best = { x, y, kind }; }
+  const consider = (x, y, kind, qa, qb) => {   // local x, y; the slots of the vertex (qa) or the two ends of the midpoint
+    const dx = x - px, dy = y - py, d2 = dx * dx + dy * dy;
+    if (d2 <= t2 && (d2 < bestD || (d2 === bestD && kind === 'end' && best.kind === 'mid'))) { bestD = d2; best = { x, y, kind, qa, qb }; }
   };
   candidates(G, px - tol, py - tol, px + tol, py + tol, i => {
     if (bb[4 * i] !== bb[4 * i] || !isOn(R, i, layerOn)) return;
     if (px < bb[4 * i] - tol || px > bb[4 * i + 2] + tol || py < bb[4 * i + 1] - tol || py > bb[4 * i + 3] + tol) return;
-    const s = R.start[i], e = s + R.count[i], ex = R.eo[2 * i], ey = R.eo[2 * i + 1];
-    let q = R.vxs[i];   // the vx slot of the next vtx 1 point
+    const s = R.start[i], e = s + R.count[i], ex = R.eo[2 * i] - G.ox, ey = R.eo[2 * i + 1] - G.oy;
+    let q = R.vxs[i];   // the slot of the next vtx 1 point
     if (isPoint(R, i)) {   // insert marker, text anchor, a one-point path
       for (let k = s; k < e; k++) {
-        if (v[k]) { consider(X[2 * q], X[2 * q + 1], 'end'); q++; }
-        else if (p[2 * k] === p[2 * k]) consider(ex + p[2 * k], ey + p[2 * k + 1], 'end');
+        if (v[k]) { consider(ex + p[2 * k], ey + p[2 * k + 1], 'end', q, -1); q++; }
+        else if (p[2 * k] === p[2 * k]) consider(ex + p[2 * k], ey + p[2 * k + 1], 'end', -1, -1);
       }
       return;
     }
-    // true vertices, and midpoints of straight segments (both ends vtx 1) from the exact pair: within a path, and a closed
-    // ring's closing segment
-    const mid = (qa, qb) => consider((X[2 * qa] + X[2 * qb]) / 2, (X[2 * qa + 1] + X[2 * qb + 1]) / 2, 'mid');
+    // true vertices, and midpoints of straight segments (both ends vtx 1): within a path, and a closed ring's closing segment
+    const X = k => ex + p[2 * k], Y = k => ey + p[2 * k + 1];
+    const mid = (ka, qa, kb, qb) => consider((X(ka) + X(kb)) / 2, (Y(ka) + Y(kb)) / 2, 'mid', qa, qb);
     const closed = R.kind[i] === KIND_CLOSED;
-    let rs = s, rsq = -1, prev = -1;   // the current path's first point and its slot; the previous point's slot (-1: vtx 0)
+    let rs = s, rsq = -1, prev = -1, prevK = -1;   // the current path's first point and its slot; the previous point's slot (-1: vtx 0) and index
     for (let k = s; k <= e; k++) {
       if (k === e || p[2 * k] !== p[2 * k] || p[2 * k + 1] !== p[2 * k + 1]) {   // end of a path
-        if (closed && k - rs >= 3 && prev >= 0 && rsq >= 0) mid(prev, rsq);
+        if (closed && k - rs >= 3 && prev >= 0 && rsq >= 0) mid(prevK, prev, rs, rsq);
         if (k < e && v[k]) q++;   // a break is never flagged; kept for safety
         rs = k + 1; rsq = -1; prev = -1;
         continue;
       }
       const cur = v[k] ? q++ : -1;
-      if (cur >= 0) consider(X[2 * cur], X[2 * cur + 1], 'end');
+      if (cur >= 0) consider(X(k), Y(k), 'end', cur, -1);
       if (k === rs) rsq = cur;
-      else if (prev >= 0 && cur >= 0) mid(prev, cur);
-      prev = cur;
+      else if (prev >= 0 && cur >= 0) mid(prevK, prev, k, cur);
+      prev = cur; prevK = k;
     }
   });
-  return best;
+  if (!best) return null;
+  // the exact coordinates of the winner
+  const xa = best.qa >= 0 && exact ? exact(best.qa) : null, xb = best.qb >= 0 && exact ? exact(best.qb) : null;
+  if (best.qa < 0) return { x: best.x + G.ox, y: best.y + G.oy, kind: best.kind };   // a vtx 0 point of a marker: no exact vertex
+  if (best.kind === 'end' && xa) return { x: xa[0], y: xa[1], kind: 'end' };
+  if (best.kind === 'mid' && xa && xb) return { x: (xa[0] + xb[0]) / 2, y: (xa[1] + xb[1]) / 2, kind: 'mid' };
+  return { x: best.x + G.ox, y: best.y + G.oy, kind: best.kind, slots: [best.qa, ...(best.kind === 'mid' ? [best.qb] : [])].filter(q => !(exact && exact(q))) };
 }
 
 // display-only live total of a selection (drawing units × unitFactor, area × unitFactor²); used = entities counted.
@@ -367,7 +397,7 @@ function measurementIndices(R, m, handles) {
     take = i => R.layer[i] === li && (bi < 0 || R.block[i] === bi);
   } else if (m.tool === 'dxf_selection') {
     const hs = new Set(handles || []);
-    take = i => hs.has(R.handles[i]);
+    take = i => hs.has(R.handle(i));
   } else return new Uint32Array(0);
   const out = [];
   for (let i = 0; i < R.n; i++) {
@@ -387,6 +417,6 @@ function firstPoint(R, i) {
   return null;
 }
 
-const TV = { decodeRender, makeView, zoomAt, pan, toWorld, toScreen, buildGrid, visible, hitTest, boxSelect, snap, previewTotal, previewBlocks, measurementIndices, firstPoint };
-if (typeof module !== 'undefined' && module.exports) module.exports = TV; else window.TV = TV;
+const TV = { decodeRender, decodeRaw, hydrate, makeView, zoomAt, pan, toWorld, toScreen, buildGrid, visible, hitTest, boxSelect, snap, previewTotal, previewBlocks, measurementIndices, firstPoint };
+if (typeof module !== 'undefined' && module.exports) module.exports = TV; else globalThis.TV = TV;   // a page or a Web Worker
 })();

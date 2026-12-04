@@ -3,7 +3,7 @@
 const assert = require('assert');
 const { parseDxf } = require('./lib/dxf/parse.js');
 const { flatten } = require('./lib/dxf/geometry.js');
-const { buildRender } = require('./lib/dxf/render.js');
+const { buildRender, buildRenderFiles } = require('./lib/dxf/render.js');
 const TV = require('./public/viewer/core.js');
 const ACI = require('./public/viewer/aci.js');
 
@@ -20,10 +20,14 @@ const hatch = (h, loops, layer = 'H') => [[0, 'HATCH'], [5, h], [8, layer], [10,
 const insert = (h, name, layer, x, y) => [[0, 'INSERT'], [5, h], [8, layer], [2, name], [10, x], [20, y]];
 const block = (name, list) => [[0, 'BLOCK'], [2, name], [70, 0], [10, 0], [20, 0], ...list, [0, 'ENDBLK']];
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, (msg || '') + ' ' + a + ' vs ' + b);
-// buildRender's Buffer → its ArrayBuffer (+ byteOffset), decoded by the browser-side decoder
+// buildRender's Buffer → its ArrayBuffer (+ byteOffset), decoded by the browser-side decoder; R.exact reads the exact
+// vertex file as the server's GET /drawings/:id/vertices does (slot q: bytes 16q .. 16q + 16)
+const exactOf = vb => q => Number.isInteger(q) && q >= 0 && 16 * q + 16 <= vb.length ? [vb.readDoubleLE(16 * q), vb.readDoubleLE(16 * q + 8)] : null;
 const load = pairs => {
-  const d = parseDxf(dxf(pairs)), buf = buildRender(d, flatten(d, { withSegs: true }));
-  return TV.decodeRender(buf.buffer, buf.byteOffset);
+  const d = parseDxf(dxf(pairs)), f = buildRenderFiles(d, flatten(d, { withSegs: true }));
+  const R = TV.decodeRender(f.render.buffer, f.render.byteOffset, f.render.length);
+  R.exact = exactOf(f.vertices);
+  return R;
 };
 const allOn = R => new Uint8Array(R.layers.length).fill(1);
 const ids = a => Array.from(a).map(Number);
@@ -40,11 +44,11 @@ assert.ok(ACI.every(c => /^#[0-9a-f]{6}$/.test(c)));
   const big = new ArrayBuffer(buf.length + 8);
   new Uint8Array(big, 8).set(buf);
   const R = TV.decodeRender(big, 8);
-  assert.strictEqual(R.n, 2); assert.strictEqual(R.version, 3);
+  assert.strictEqual(R.n, 2); assert.strictEqual(R.version, 4);
   assert.deepStrictEqual(R.handles, ['A', 'S']); assert.deepStrictEqual(ids(R.kind), [0, 1]); assert.deepStrictEqual(ids(R.count), [2, 4]);
   assert.ok(R.pts instanceof Float32Array && R.eo instanceof Float64Array && R.len instanceof Float64Array);
   assert.strictEqual(R.pts.buffer, big, 'pts is a view on the given buffer');
-  assert.strictEqual(R.eo.buffer, big);
+  assert.strictEqual(R.len.buffer, big, 'len too (eo is decoded from the anchors: a new array)');
   assert.deepStrictEqual(Array.from(R.eo), [0, 0, 10, 0]); assert.strictEqual(R.len[0], 5);
   // unaligned: still decodes (copies only what must be copied)
   const odd = new ArrayBuffer(buf.length + 3); new Uint8Array(odd, 3).set(buf);
@@ -219,17 +223,83 @@ assert.ok(ACI.every(c => /^#[0-9a-f]{6}$/.test(c)));
     }
     for (const [a, b] of ends) { const r = TV.snap(GS, S, a + 1e-4, b, tol, onS); assert.strictEqual(r && r.kind, 'end', what + ': run end'); near(r.x, a, 1e-9); near(r.y, b, 1e-9); }
   }
-  // decoder: a format 2 file is refused by version; a truncated format 3 file by size
+  // decoder: a format 3 file is refused by version; a truncated format 4 file by size
   const d = parseDxf(dxf(ents([...line('A', 'K', 0, 0, 5, 0), ...lwp('S', sq(10, 0, 2), true, 'K')]))), buf = buildRender(d, flatten(d, { withSegs: true }));
-  const hl = buf.readUInt32LE(0), hdr = buf.subarray(4, 4 + hl).toString('utf8').replace('"version":3', '"version":2');
+  const hl = buf.readUInt32LE(0), hdr = buf.subarray(4, 4 + hl).toString('utf8').replace('"version":4', '"version":3');
   const v2 = Buffer.concat([buf.subarray(0, 4), Buffer.from(hdr, 'utf8'), buf.subarray(4 + hl)]);
-  assert.throws(() => TV.decodeRender(v2.buffer.slice(v2.byteOffset, v2.byteOffset + v2.length)), /invalid display file: version 2, expected 3/);
+  assert.throws(() => TV.decodeRender(v2.buffer.slice(v2.byteOffset, v2.byteOffset + v2.length)), /invalid display file: version 3, expected 4/);
   for (const cut of [1, 3, 8, 17]) {
     const tr = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length - cut);
     assert.throws(() => TV.decodeRender(tr), /invalid display file: size/, 'truncated by ' + cut);
   }
   const extra = new Uint8Array(buf.length + 8); extra.set(buf);
   assert.throws(() => TV.decodeRender(extra.buffer), /invalid display file: size/, 'trailing bytes');
+}
+
+// ---- format 4: exact vertices on demand (the vertex file), shared point runs, origins from anchors, handles ----
+{
+  // a block of a line, a polyline and an arc inserted 3 times at the same angle and once turned, at georeferenced mm
+  const X = 500000123.4567, Y = 2700000456.789;
+  const blk = block('B', [...line('L', 'K', 0, 0, 1000.123, 0), ...lwp('P', [[0, 0], [10.5, 20.25], [30.125, 5]], true, 'K'),
+    [0, 'ARC'], [5, 'A'], [8, 'K'], [10, 50], [20, 50], [40, 7.5], [50, 10], [51, 170]]);
+  const ins = (h, x, y, rot) => [...insert(h, 'B', 'MH', x, y), [50, rot]];
+  const pairs = [...sec('BLOCKS', blk), ...ents([...ins('I1', X, Y, 0), ...ins('I2', X + 3000.25, Y + 17.5, 0), ...ins('I3', X - 777.7, Y + 999.9, 0),
+    ...ins('I4', X + 100, Y - 4000.3, 33), ...line('T1', 'K', X, Y, X + 12345.678, Y - 9.87)])];
+  const d = parseDxf(dxf(pairs)), flat = flatten(d, { withSegs: true }), f = buildRenderFiles(d, flat), R = TV.decodeRender(f.render.buffer, f.render.byteOffset, f.render.length);
+  assert.deepStrictEqual(R.handles, flat.map(e => e.handle));
+  // shared runs: I2 and I3 reuse I1's runs (the same block at the same angle); I4 (turned) has its own
+  const at = h => R.handles.indexOf(h);
+  for (const c of ['L', 'P', 'A']) {
+    assert.strictEqual(R.start[at('I2/' + c)], R.start[at('I1/' + c)], c + ': I2 shares the run of I1');
+    assert.strictEqual(R.start[at('I3/' + c)], R.start[at('I1/' + c)], c + ': I3 shares the run of I1');
+    assert.notStrictEqual(R.start[at('I4/' + c)], R.start[at('I1/' + c)], c + ': I4 (turned) has its own run');
+  }
+  let total = 0; for (let i = 0; i < R.n; i++) total += R.count[i];
+  assert.ok(R.pts.length / 2 < total * 0.6, 'the pool holds fewer points than the entities: ' + R.pts.length / 2 + ' < ' + total);
+  // own origins: within q / 2 of the true ones (the bbox min, the insert point)
+  assert.ok(R.header.q > 0 && R.header.q < 1e-4, 'q ' + R.header.q);
+  for (let i = 0; i < R.n; i++) {
+    const e = flat[i], o = e.kind === 'insert' ? e.ins : e.bbox;
+    near(R.eo[2 * i], o[0], R.header.q / 2, 'eo x ' + e.handle); near(R.eo[2 * i + 1], o[1], R.header.q / 2, 'eo y ' + e.handle);
+  }
+  // the vertex file: one exact (x, y) per true vertex, entity by entity (shared runs counted for each); every slot is the
+  // display point it belongs to, exactly
+  const ex = exactOf(f.vertices);
+  assert.strictEqual(f.vertices.length, 16 * R.nvx, 'vertex file: 16 bytes per true vertex');
+  let checked = 0;
+  for (let i = 0; i < R.n; i++) for (let k = R.start[i], e = k + R.count[i], q = R.vxs[i]; k < e; k++) {
+    if (!R.vtx[k]) continue;
+    const [x, y] = ex(q++);
+    near(x, R.eo[2 * i] + R.pts[2 * k], 1e-3, 'slot x'); near(y, R.eo[2 * i + 1] + R.pts[2 * k + 1], 1e-3, 'slot y'); checked++;
+  }
+  assert.strictEqual(checked, R.nvx);
+  // snap through the on-demand path: without the exact vertices the display point and the slots to ask for; with them exact
+  const G = TV.buildGrid(R), on = allOn(R), cache = new Map();
+  const ask = slots => { for (const q of slots) cache.set(q, ex(q)); };   // the request GET /vertices?q=… would make
+  const exactNow = q => cache.get(q);
+  const B1 = [X + 1000.123 + 3000.25, Y + 17.5];   // I2/L's far end
+  const a = TV.snap(G, R, B1[0] + 0.3, B1[1] - 0.2, 1, on, exactNow);
+  assert.strictEqual(a.kind, 'end'); assert.ok(Array.isArray(a.slots) && a.slots.length === 1, 'not known yet: the slot to ask for');
+  near(a.x, B1[0], 1e-3, 'the display point meanwhile'); near(a.y, B1[1], 1e-3);
+  ask(a.slots);
+  assert.deepStrictEqual(TV.snap(G, R, B1[0] + 0.3, B1[1] - 0.2, 1, on, exactNow), { x: B1[0], y: B1[1], kind: 'end' }, 'exact once fetched');
+  const M = [X + 12345.678 / 2, Y - 9.87 / 2], m = TV.snap(G, R, M[0] + 0.2, M[1], 1, on, exactNow);
+  assert.strictEqual(m.kind, 'mid'); assert.strictEqual(m.slots.length, 2, 'a midpoint asks for both ends');
+  ask(m.slots);
+  assert.deepStrictEqual(TV.snap(G, R, M[0] + 0.2, M[1], 1, on, exactNow), { x: (X + X + 12345.678) / 2, y: (Y + Y - 9.87) / 2, kind: 'mid' }, 'exact midpoint');
+  // decodeRaw is plain data (what the worker posts: no functions, no getters); hydrate gives handle(i) and handles
+  const raw = TV.decodeRaw(f.render.buffer, f.render.byteOffset, f.render.length);
+  assert.ok(Object.values(raw).every(v => typeof v !== 'function'), 'plain data');
+  assert.ok(!('handles' in raw), 'no handle array in the raw data');
+  const H = TV.hydrate(structuredClone(raw));
+  for (let i = 0; i < R.n; i++) assert.strictEqual(H.handle(i), flat[i].handle);
+  assert.deepStrictEqual(H.handles, R.handles);
+  assert.deepStrictEqual(Array.from(H.eo), Array.from(R.eo));
+}
+// handles with non-ASCII text (a malformed file) still line up
+{
+  const R = load(ents([...line('Ä1', 'K', 0, 0, 1, 0), ...line('B2', 'K', 0, 1, 1, 1), ...line('ج3', 'K', 0, 2, 1, 2)]));
+  assert.deepStrictEqual(R.handles, ['Ä1', 'B2', 'ج3']); assert.strictEqual(R.handle(2), 'ج3'); assert.strictEqual(R.handle(1), 'B2');
 }
 
 // ---- preview totals (display only): two 5 m lines drawn in mm → 10 ----

@@ -3,8 +3,8 @@
 // PDF and image drawings (batch 3): stored as <sha256>.pdf / .png / .jpg, never parsed on the server; the browser reads a
 // PDF's pages with pdf.js and registers them (POST /drawings/:id/pages).
 // Files live in DATA_DIR/drawings as <sha256>.dxf, <sha256>.json.gz (full cache, for later batches) and
-// <sha256>.summary.json.gz (what the GET routes read) and <sha256>.render.bin.gz (the viewer's display file, lib/dxf/render.js),
-// never in the database.
+// <sha256>.summary.json.gz (what the GET routes read), <sha256>.render.bin.gz (the viewer's display file, lib/dxf/render.js)
+// and <sha256>.vertices.bin (its exact vertices, read a few at a time when the viewer snaps), never in the database.
 const fs = require('fs'), fsp = require('fs/promises'), path = require('path'), crypto = require('crypto'), zlib = require('zlib');
 const { Worker } = require('worker_threads');
 const { UNIT_TO_M, normUom } = require('../lib/units');
@@ -105,7 +105,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   // temp uploads left by a stopped server are never valid: remove them
   for (const f of fs.readdirSync(DIR)) if (f.startsWith('tmp-')) { try { fs.unlinkSync(path.join(DIR, f)); } catch (e) { /* in use or gone */ } }
   const dxfFile = sha => path.join(DIR, sha + '.dxf'), cacheFile = sha => path.join(DIR, sha + '.json.gz'), summaryFile = sha => path.join(DIR, sha + '.summary.json.gz');
-  const renderFile = sha => path.join(DIR, sha + '.render.bin.gz');
+  const renderFile = sha => path.join(DIR, sha + '.render.bin.gz'), verticesFile = sha => path.join(DIR, sha + '.vertices.bin');
   const storedFile = (sha, ext) => path.join(DIR, sha + '.' + ext);   // the uploaded file: ext dxf | pdf | png | jpg
   // the stored file type of a drawing row (an image is .png or .jpg: the same content always has the same name)
   const extOf = d => d.kind === 'pdf' ? 'pdf' : d.kind === 'image' ? (fs.existsSync(storedFile(d.sha256, 'png')) ? 'png' : 'jpg') : 'dxf';
@@ -247,7 +247,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
   // (the rule of release: no drawing row, no upload holding it, no parse running)
   function dropUnused(sha, ext) {
     if (holds.has(sha) || inflight.has(sha) || db.prepare('SELECT 1 FROM drawings WHERE sha256=? LIMIT 1').get(sha)) return;
-    const files = ext === 'dxf' ? [storedFile(sha, ext), cacheFile(sha), summaryFile(sha), renderFile(sha)] : [storedFile(sha, ext)];
+    const files = ext === 'dxf' ? [storedFile(sha, ext), cacheFile(sha), summaryFile(sha), renderFile(sha), verticesFile(sha)] : [storedFile(sha, ext)];
     for (const f of files) { try { fs.unlinkSync(f); } catch (e) { /* gone already */ } }
     summaries.delete(sha);
   }
@@ -399,7 +399,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
       // the summary last: a current summary means the other files are there too
       // no display file (the summary says why): a stale one of an earlier parse is removed
       try {
-        if (r.render) await writeGz(r.render, renderFile(sha)); else await fsp.unlink(renderFile(sha)).catch(e => { if (e.code !== 'ENOENT') throw e; });
+        const gone = f => fsp.unlink(f).catch(e => { if (e.code !== 'ENOENT') throw e; });
+        if (r.render) { await writeGz(r.vertices, verticesFile(sha)); await writeGz(r.render, renderFile(sha)); } else { await gone(renderFile(sha)); await gone(verticesFile(sha)); }
         await writeGz(r.cache, cacheFile(sha)); await writeGz(r.summary, summaryFile(sha));
       }
       catch (e) { return { ok: false, transient: true, error: 'could not save the parse result (' + (e.code || 'error') + ')' }; }
@@ -433,8 +434,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     try { buf = await fsp.readFile(summaryFile(sha)); } catch (e) { bad('the parsed drawing is missing: upload the drawing again', 409); }
     return JSON.parse((await gunzip(buf)).toString('utf8'));
   };
-  // the display file written with a summary is there, or the summary records why there is none
-  const renderDone = (v, sha) => (v.render && v.render.ok === false) || fs.existsSync(renderFile(sha));
+  // the display file (and its vertex file) written with a summary is there, or the summary records why there is none
+  const renderDone = (v, sha) => (v.render && v.render.ok === false) || (fs.existsSync(renderFile(sha)) && fs.existsSync(verticesFile(sha)));
   // true when the stored summary was written by this parser version (never reuse another version's numbers) and is complete
   const summaryCurrent = async sha => { try { const v = await loadSummary(sha); return v.version === PARSER_VERSION && renderDone(v, sha); } catch (e) { return false; } };
   // parse the stored .dxf again (shared queue). A failure is recorded on the drawings that were 'ready', so later views
@@ -1267,6 +1268,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
       return reply(res, 200, { units: d.units, units_confirmed: d.units !== null, layers: lt.layers, warnings: [...c.warnings, ...lt.warnings] });
     }
     if (sub === 'render' && parts.length === 3 && method === 'GET') { need(me, 'admin', 'qs', 'viewer'); dxfOnly(); return serveRender(req, res, d, me); }
+    if (sub === 'vertices' && parts.length === 3 && method === 'GET') { need(me, 'admin', 'qs', 'viewer'); dxfOnly(); return serveVertices(res, url, d); }
     if (sub === 'file' && parts.length === 3 && method === 'GET') return serveFile(req, res, d, me);
     if (sub === 'pages' && parts.length === 3 && method === 'POST') return registerPages(req, res, d, t, me);
     if (sub === 'calibrations' && parts.length >= 3 && parts.length <= 5) return calibrationApi(req, res, parts, d, t, me);
@@ -1285,13 +1287,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     return false;
   }
 
-  // the display file, gzipped bytes as stored. Geometry is not a quantity: served before units are confirmed.
+  const renderTag = sha => `"${sha}-${PARSER_VERSION}"`;
+  // the display file, gzipped bytes as stored (never compressed again per request). Geometry is not a quantity: served
+  // before units are confirmed.
   // no-cache: the browser keeps it but asks every time (ETag, 304), so a re-parsed file is never shown from a stale copy.
   async function serveRender(req, res, d, me) {
     need(me, 'admin', 'qs', 'viewer');
     if (d.status !== 'ready') bad(`drawing is ${d.status}: nothing to show yet`, 409);
-    const sha = d.sha256, etag = `"${sha}-${PARSER_VERSION}"`;
-    if (!fs.existsSync(renderFile(sha))) summaries.delete(sha);   // readSummary then parses the file again
+    const sha = d.sha256, etag = renderTag(sha);
+    if (!fs.existsSync(renderFile(sha)) || !fs.existsSync(verticesFile(sha))) summaries.delete(sha);   // readSummary then parses the file again
     const v = await readSummary(sha);
     if (v.render && v.render.ok === false) bad('display not available for this drawing: ' + plain(v.render.error), 409);   // recorded: no re-parse
     const tags = String(req.headers['if-none-match'] || '').split(',').map(t => t.trim().replace(/^W\//, ''));
@@ -1306,6 +1310,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     res.on('close', () => rs.destroy());
     rs.pipe(res);
     return true;
+  }
+
+  // GET /drawings/:id/vertices?tag=<the display file's ETag>&q=<slot>,<slot>… -> { vertices: [[x, y], …] }: the exact world
+  // coordinates of those true vertices (slots: lib/dxf/render.js, vertex file), for the viewer's snap (R7). A tag that is not
+  // the current display file's (the drawing was parsed again since the viewer opened it): 409, open it again.
+  const MAX_VERTEX_SLOTS = 256;
+  async function serveVertices(res, url, d) {
+    if (d.status !== 'ready') bad(`drawing is ${d.status}: nothing to show yet`, 409);
+    const sha = d.sha256, tag = url.searchParams.get('tag'), qs = String(url.searchParams.get('q') || '').split(',');
+    if (tag !== renderTag(sha)) bad('the drawing was read again since it was opened: open the viewer again', 409);
+    if (qs.length > MAX_VERTEX_SLOTS || !qs.every(x => /^\d{1,10}$/.test(x))) bad('q must be 1 to ' + MAX_VERTEX_SLOTS + ' vertex numbers');
+    let fh;
+    try { fh = await fsp.open(verticesFile(sha), 'r'); } catch (e) { summaries.delete(sha); bad('the parsed drawing is missing: open the viewer again', 409); }
+    try {
+      const size = (await fh.stat()).size, b = Buffer.alloc(16), out = [];
+      for (const x of qs) {
+        const q = Number(x);
+        if (16 * q + 16 > size) bad('vertex ' + q + ' out of range');
+        const { bytesRead } = await fh.read(b, 0, 16, 16 * q);
+        if (bytesRead !== 16) bad('vertex ' + q + ' out of range');
+        out.push([b.readDoubleLE(0), b.readDoubleLE(8)]);
+      }
+      return reply(res, 200, { vertices: out });
+    } finally { await fh.close().catch(() => {}); }
   }
 
   // ---- measurements: a layer metric or a block count linked to a tender row -----------------------------------
