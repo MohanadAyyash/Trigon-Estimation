@@ -5,7 +5,7 @@
 //   - in Chromium (skipped when playwright is not installed): the display file is decoded in the worker, the drawing shows
 //     within FIRST_PAINT_MS of Open, and no main-thread task is longer than LONG_TASK_MS (PerformanceObserver 'longtask')
 //     while it loads, zooms and pans; hover, click selection and snap (the exact vertex through GET /vertices) work; the
-//     page stays within MAX_DOM elements.
+//     page stays within MAX_DOM elements. Load, zoom and pan again at deviceScaleFactor 2.
 // VIEWER_PERF_SCALE (0 < s ≤ 1, default 1) builds a smaller drawing of the same shape; the size bound scales with it.
 const fs = require('fs'), os = require('os'), path = require('path'), assert = require('assert'), zlib = require('zlib');
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'est-perf-'));
@@ -72,86 +72,94 @@ server.listen(0, async () => {
     try { pw = require('playwright'); } catch (e) { console.log('perf: playwright not installed, browser checks skipped'); }
     if (!pw) { console.log('viewer perf ok'); return done(0); }
     browser = await pw.chromium.launch();
-    const page = await browser.newPage({ viewport: { width: 1360, height: 1000 }, deviceScaleFactor: 1 });
-    const errors = [];
-    page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
-    page.on('pageerror', e => errors.push(String(e)));
-    // every main-thread task over 50 ms, from the start (buffered)
-    await page.addInitScript(() => {
-      window.__longTasks = [];
-      try { new PerformanceObserver(l => { for (const e of l.getEntries()) window.__longTasks.push({ start: e.startTime, ms: e.duration }); }).observe({ type: 'longtask', buffered: true }); } catch (e) { window.__longTasks = null; }
-    });
-    let vertexRequests = 0;
-    page.on('request', r => { if (r.url().includes('/vertices?')) vertexRequests++; });
-    await page.goto(origin + '/');
-    await page.fill('#login-username', 'admin'); await page.fill('#login-password', 'secret12'); await page.click('#login-submit');
-    await page.waitForSelector('#page-home');
-    const D = `#drawings[data-tender="${tid}"]`;
-    assert.ok(Array.isArray(await page.evaluate(() => window.__longTasks)), 'the browser reports long tasks');
-    const tasksSince = since => page.evaluate(s => window.__longTasks.filter(x => x.start >= s), since);
-    const now = () => page.evaluate(() => performance.now());
-    // the drawings tab: the layer table (hundreds of bound-xref layers) and the warnings (5,000: one line per code)
-    const tTab = await now();
-    await page.goto(`${origin}/#/tender/${tid}/drawings/${did}`);
-    await page.waitForSelector(D + ' #tv-open');
-    await page.waitForSelector(D + ' #dw-layers');
-    const domTab = await page.evaluate(() => document.getElementsByTagName('*').length);
-    const nLayers = await page.$$eval(D + ' #dw-layers tr[data-layer]', x => x.length), nWarn = await page.$$eval(D + ' #dw-warnings li', x => x.length);
-    assert.ok(nLayers > 300 * Math.min(1, SCALE * 10) && nWarn <= 20, `layer rows ${nLayers}, warning lines ${nWarn}`);
-    const idle = () => page.evaluate(() => window.__tvViewer.whenIdle());
+    // one page: the drawings tab, Open, zoom and pan; at dsf 1 also hover, selection and snap
+    const browse = async dsf => {
+      const page = await browser.newPage({ viewport: { width: 1360, height: 1000 }, deviceScaleFactor: dsf });
+      const errors = [];
+      page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+      page.on('pageerror', e => errors.push(String(e)));
+      // every main-thread task over 50 ms, from the start (buffered)
+      await page.addInitScript(() => {
+        window.__longTasks = [];
+        try { new PerformanceObserver(l => { for (const e of l.getEntries()) window.__longTasks.push({ start: e.startTime, ms: e.duration }); }).observe({ type: 'longtask', buffered: true }); } catch (e) { window.__longTasks = null; }
+      });
+      let vertexRequests = 0;
+      page.on('request', r => { if (r.url().includes('/vertices?')) vertexRequests++; });
+      await page.goto(origin + '/');
+      await page.fill('#login-username', 'admin'); await page.fill('#login-password', 'secret12'); await page.click('#login-submit');
+      await page.waitForSelector('#page-home');
+      const D = `#drawings[data-tender="${tid}"]`;
+      assert.ok(Array.isArray(await page.evaluate(() => window.__longTasks)), 'the browser reports long tasks');
+      const tasksSince = since => page.evaluate(s => window.__longTasks.filter(x => x.start >= s), since);
+      const now = () => page.evaluate(() => performance.now());
+      // the drawings tab: the layer table (hundreds of bound-xref layers) and the warnings (5,000: one line per code)
+      const tTab = await now();
+      await page.goto(`${origin}/#/tender/${tid}/drawings/${did}`);
+      await page.waitForSelector(D + ' #tv-open');
+      await page.waitForSelector(D + ' #dw-layers');
+      const domTab = await page.evaluate(() => document.getElementsByTagName('*').length);
+      const nLayers = await page.$$eval(D + ' #dw-layers tr[data-layer]', x => x.length), nWarn = await page.$$eval(D + ' #dw-warnings li', x => x.length);
+      assert.ok(nLayers > 300 * Math.min(1, SCALE * 10) && nWarn <= 20, `layer rows ${nLayers}, warning lines ${nWarn}`);
+      const idle = () => page.evaluate(() => window.__tvViewer.whenIdle());
 
-    // ---- open: decode in the worker, first paint, no long task ----
-    const t0 = await now();
-    await page.click(D + ' #tv-open');
-    await page.waitForSelector(D + ' #tv-canvas[data-ready="1"]', { timeout: 120000 });
-    await page.waitForFunction(() => window.__tvPaint && window.__tvPaint.done > 0, null, { timeout: 120000 });
-    const paint = await page.evaluate(() => window.__tvPaint), dec = await page.evaluate(() => window.__tvDecode);
-    const loadTasks = await tasksSince(t0);
-    assert.strictEqual(dec.worker, true, 'decoded in the worker');
-    const firstMs = paint.first - t0, doneMs = paint.done - t0;
-    console.log(`perf: open → first paint ${Math.round(firstMs)} ms, complete ${Math.round(doneMs)} ms (worker: download ${Math.round(dec.ms.fetch)} ms, decode ${Math.round(dec.ms.decode)} ms, grid ${Math.round(dec.ms.grid)} ms); ` +
-      `long tasks while loading: ${loadTasks.map(x => Math.round(x.ms)).join(', ') || 'none'}`);
-    assert.ok(firstMs <= FIRST_PAINT_MS, `first paint after ${Math.round(firstMs)} ms (bound ${FIRST_PAINT_MS})`);
+      // ---- open: decode in the worker, first paint, no long task ----
+      const t0 = await now();
+      await page.click(D + ' #tv-open');
+      await page.waitForSelector(D + ' #tv-canvas[data-ready="1"]', { timeout: 120000 });
+      await page.waitForFunction(() => window.__tvPaint && window.__tvPaint.done > 0, null, { timeout: 120000 });
+      const paint = await page.evaluate(() => window.__tvPaint), dec = await page.evaluate(() => window.__tvDecode);
+      const loadTasks = await tasksSince(t0);
+      assert.strictEqual(dec.worker, true, 'decoded in the worker');
+      const firstMs = paint.first - t0, doneMs = paint.done - t0;
+      console.log(`perf dsf ${dsf}: open → first paint ${Math.round(firstMs)} ms, complete ${Math.round(doneMs)} ms (worker: download ${Math.round(dec.ms.fetch)} ms, decode ${Math.round(dec.ms.decode)} ms, grid ${Math.round(dec.ms.grid)} ms); ` +
+        `long tasks while loading: ${loadTasks.map(x => Math.round(x.ms)).join(', ') || 'none'}`);
+      assert.ok(firstMs <= FIRST_PAINT_MS, `first paint after ${Math.round(firstMs)} ms (bound ${FIRST_PAINT_MS})`);
 
-    // ---- zoom and pan (each settled: the drawing pass done) ----
-    await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
-    const box = await page.locator('#tv-canvas').boundingBox(), cx = box.x + box.width / 2, cy = box.y + box.height / 2;
-    await page.mouse.move(cx, cy);
-    const t1 = await now(), steps = [];
-    const timed = async (what, act) => { const a = await now(); await act(); await idle(); steps.push(what + ' ' + Math.round(await now() - a)); };
-    for (let k = 0; k < 6; k++) await timed('zoom in', () => page.mouse.wheel(0, -300));
-    await timed('pan', async () => { await page.mouse.down({ button: 'middle' }); await page.mouse.move(cx - 200, cy - 80, { steps: 5 }); await page.mouse.up({ button: 'middle' }); });
-    for (let k = 0; k < 3; k++) await timed('zoom out', () => page.mouse.wheel(0, 400));
-    // a burst of wheel steps without waiting (a mouse wheel spun): every one restarts the pass
-    await timed('wheel burst', async () => { for (let k = 0; k < 10; k++) { await page.mouse.wheel(0, k < 5 ? -120 : 120); await page.waitForTimeout(16); } });
-    await timed('fit', () => page.click('#tv-fit'));
-    await timed('pan at fit', async () => { await page.mouse.move(cx, cy); await page.mouse.down({ button: 'middle' }); await page.mouse.move(cx + 150, cy + 60, { steps: 5 }); await page.mouse.up({ button: 'middle' }); });
-    const navTasks = await tasksSince(t1);
-    console.log('perf: settled after (ms): ' + steps.join(', ') + '; long tasks: ' + (navTasks.map(x => Math.round(x.ms)).join(', ') || 'none'));
+      // ---- zoom and pan (each settled: the drawing pass done) ----
+      await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+      const box = await page.locator('#tv-canvas').boundingBox(), cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+      await page.mouse.move(cx, cy);
+      const t1 = await now(), steps = [];
+      const timed = async (what, act) => { const a = await now(); await act(); await idle(); steps.push(what + ' ' + Math.round(await now() - a)); };
+      for (let k = 0; k < 6; k++) await timed('zoom in', () => page.mouse.wheel(0, -300));
+      await timed('pan', async () => { await page.mouse.down({ button: 'middle' }); await page.mouse.move(cx - 200, cy - 80, { steps: 5 }); await page.mouse.up({ button: 'middle' }); });
+      for (let k = 0; k < 3; k++) await timed('zoom out', () => page.mouse.wheel(0, 400));
+      // a burst of wheel steps without waiting (a mouse wheel spun): every one restarts the pass
+      await timed('wheel burst', async () => { for (let k = 0; k < 10; k++) { await page.mouse.wheel(0, k < 5 ? -120 : 120); await page.waitForTimeout(16); } });
+      await timed('fit', () => page.click('#tv-fit'));
+      await timed('pan at fit', async () => { await page.mouse.move(cx, cy); await page.mouse.down({ button: 'middle' }); await page.mouse.move(cx + 150, cy + 60, { steps: 5 }); await page.mouse.up({ button: 'middle' }); });
+      const navTasks = await tasksSince(t1);
+      console.log('perf dsf ' + dsf + ': settled after (ms): ' + steps.join(', ') + '; long tasks: ' + (navTasks.map(x => Math.round(x.ms)).join(', ') || 'none'));
 
-    // ---- hit test, selection and snap at the first hatch's corner (an exact vertex through GET /vertices), its layer alone ----
-    const hi = (await page.evaluate(h => window.__tvViewer.indicesOf([h]), meta.hatch.handle))[0];
-    assert.ok(hi >= 0, 'the hatch is in the display file');
-    await page.evaluate(i => window.__tvViewer.zoomTo([i]), hi); await idle();
-    await page.click('#tv-none'); await page.check('#tv-layers [data-layer="SITE$0$G-HATCH"] input'); await idle();   // the hatches alone
-    const at = (x, y) => page.evaluate(([x, y]) => { const v = window.__tvViewer, [sx, sy] = TV.toScreen(v.view(), x, y), r = v.canvas.getBoundingClientRect(); return [r.left + sx, r.top + sy]; }, [x, y]);
-    const [hx, hy] = meta.hatch.corner;
-    { const [sx, sy] = await at(hx, hy); await page.mouse.move(sx + 1, sy + 3); await idle(); }
-    assert.ok((await page.textContent('#tv-hover')).includes(meta.hatch.handle), 'hover names the hatch: ' + await page.textContent('#tv-hover'));
-    { const [sx, sy] = await at(hx, hy); await page.mouse.click(sx + 1, sy + 3); await idle(); }
-    assert.deepStrictEqual(await page.evaluate(() => window.__tvViewer.selectedHandles()), [meta.hatch.handle], 'click selects the hatch');
-    await page.check('#tv-snap');
-    { const [sx, sy] = await at(hx, hy); await page.mouse.move(sx - 3, sy + 2); await idle(); }   // outside the hatch: its inner loop is a few px away
-    const sp = await page.evaluate(() => window.__tvViewer.snapPoint());
-    if (!sp || sp.x !== hx || sp.y !== hy) console.log('perf: snap at scale ' + await page.evaluate(() => window.__tvViewer.view().scale) + ' px/unit: ' + JSON.stringify(sp));
-    assert.deepStrictEqual(sp, { x: hx, y: hy, kind: 'end' }, 'snap on the exact corner');
-    assert.ok(vertexRequests > 0, 'the exact corner came from GET /vertices');
-    const allTasks = await tasksSince(tTab), longest = Math.max(0, ...allTasks.map(x => x.ms));
-    const dom = await page.evaluate(() => document.getElementsByTagName('*').length);
-    console.log(`perf: longest main-thread task ${Math.round(longest)} ms (bound ${LONG_TASK_MS}, from the drawings tab on); DOM elements: tab ${domTab} (${nLayers} layer rows, ${nWarn} warning lines), with the viewer ${dom} (bound ${MAX_DOM})`);
-    for (const x of allTasks) assert.ok(x.ms <= LONG_TASK_MS, `a main-thread task of ${Math.round(x.ms)} ms (bound ${LONG_TASK_MS})`);
-    assert.ok(dom <= MAX_DOM, `${dom} DOM elements (bound ${MAX_DOM})`);
-    assert.deepStrictEqual(errors, [], 'no console errors');
+      if (dsf === 1) {
+        // ---- hit test, selection and snap at the first hatch's corner (an exact vertex through GET /vertices), its layer alone ----
+        const hi = (await page.evaluate(h => window.__tvViewer.indicesOf([h]), meta.hatch.handle))[0];
+        assert.ok(hi >= 0, 'the hatch is in the display file');
+        await page.evaluate(i => window.__tvViewer.zoomTo([i]), hi); await idle();
+        await page.click('#tv-none'); await page.check('#tv-layers [data-layer="SITE$0$G-HATCH"] input'); await idle();   // the hatches alone
+        const at = (x, y) => page.evaluate(([x, y]) => { const v = window.__tvViewer, [sx, sy] = TV.toScreen(v.view(), x, y), r = v.canvas.getBoundingClientRect(); return [r.left + sx, r.top + sy]; }, [x, y]);
+        const [hx, hy] = meta.hatch.corner;
+        { const [sx, sy] = await at(hx, hy); await page.mouse.move(sx + 1, sy + 3); await idle(); }
+        assert.ok((await page.textContent('#tv-hover')).includes(meta.hatch.handle), 'hover names the hatch: ' + await page.textContent('#tv-hover'));
+        { const [sx, sy] = await at(hx, hy); await page.mouse.click(sx + 1, sy + 3); await idle(); }
+        assert.deepStrictEqual(await page.evaluate(() => window.__tvViewer.selectedHandles()), [meta.hatch.handle], 'click selects the hatch');
+        await page.check('#tv-snap');
+        { const [sx, sy] = await at(hx, hy); await page.mouse.move(sx - 3, sy + 2); await idle(); }   // outside the hatch: its inner loop is a few px away
+        const sp = await page.evaluate(() => window.__tvViewer.snapPoint());
+        if (!sp || sp.x !== hx || sp.y !== hy) console.log('perf dsf ' + dsf + ': snap at scale ' + await page.evaluate(() => window.__tvViewer.view().scale) + ' px/unit: ' + JSON.stringify(sp));
+        assert.deepStrictEqual(sp, { x: hx, y: hy, kind: 'end' }, 'snap on the exact corner');
+        assert.ok(vertexRequests > 0, 'the exact corner came from GET /vertices');
+      }
+      const allTasks = await tasksSince(tTab), longest = Math.max(0, ...allTasks.map(x => x.ms));
+      const dom = await page.evaluate(() => document.getElementsByTagName('*').length);
+      console.log(`perf dsf ${dsf}: longest main-thread task ${Math.round(longest)} ms (bound ${LONG_TASK_MS}, from the drawings tab on); DOM elements: tab ${domTab} (${nLayers} layer rows, ${nWarn} warning lines), with the viewer ${dom} (bound ${MAX_DOM})`);
+      for (const x of allTasks) assert.ok(x.ms <= LONG_TASK_MS, `a main-thread task of ${Math.round(x.ms)} ms (bound ${LONG_TASK_MS})`);
+      assert.ok(dom <= MAX_DOM, `${dom} DOM elements (bound ${MAX_DOM})`);
+      assert.deepStrictEqual(errors, [], 'no console errors');
+      await page.close();
+    };
+    await browse(1);
+    await browse(2);   // a high-density screen: 4 × the device pixels (dots, canvases)
     console.log('viewer perf ok');
     done(0);
   } catch (e) {

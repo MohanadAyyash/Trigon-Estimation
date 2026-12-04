@@ -124,13 +124,24 @@ function create(canvas, R, opts) {
   // A drawing pass: frame f ({ view, w, h }: CSS px) onto context g at k device px per CSS px. marks: the screen's extras
   // (the previous version underneath, highlighted and selected entities, the legend rows); extra: an export's measured
   // entities. step(ms) draws for about ms and returns true once the whole frame is drawn.
-  function makePass(g, f, k, marks, extra) {
+  // the dot buffers of one size (device px): occupancy, the dot image and its canvas. The screen's passes share one set
+  // (one pass at a time); an export makes its own.
+  function dotBuffers(DW, DH, keep) {
+    if (keep && keep.DW === DW && keep.DH === DH) { keep.occ.fill(0); return keep; }
+    const img = new ImageData(DW, DH), scratch = document.createElement('canvas');
+    scratch.width = DW; scratch.height = DH;
+    return { DW, DH, occ: new Uint8Array(DW * DH), img, dots: new Uint32Array(img.data.buffer), scratch, sc: scratch.getContext('2d') };
+  }
+  let screenDots = null;
+  function makePass(g, f, k, marks, extra, screen) {
     const view = f.view, s = view.scale;
     const a = TV.toWorld(view, 0, f.h), b = TV.toWorld(view, f.w, 0);
     const DW = Math.max(1, Math.ceil(f.w * k)), DH = Math.max(1, Math.ceil(f.h * k));
-    // dots of tiny entities (and markers, once per pixel): device pixels, drawn as an image over the strokes of each step
-    let img = null, dots = null, dirty = false, scratch = null;
-    const occ = new Uint8Array(DW * DH);   // 1: a dot, 2: a marker drawn there
+    // dots of tiny entities (and markers, once per pixel): device pixels, drawn as an image over the strokes of each step;
+    // only the rectangle dotted since the last flush is copied and cleared
+    const B = screen ? (screenDots = dotBuffers(DW, DH, screenDots)) : dotBuffers(DW, DH, null);
+    const occ = B.occ, dots = B.dots;   // occ: 1 a dot, 2 a marker drawn there
+    let x0d = DW, y0d = DH, x1d = -1, y1d = -1;
     const dot = (GX, i, rgba) => {   // at the centre of the entity's bbox
       const bb = GX.bb, sx = ((bb[4 * i] + bb[4 * i + 2]) / 2 + GX.ox - view.ox) * s + view.tx, sy = -((bb[4 * i + 1] + bb[4 * i + 3]) / 2 + GX.oy - view.oy) * s + view.ty;
       const px = Math.floor(sx * k), py = Math.floor(sy * k);
@@ -138,16 +149,16 @@ function create(canvas, R, opts) {
       const at = py * DW + px;
       if (occ[at] & 1) return;
       occ[at] |= 1;
-      if (!img) { img = new ImageData(DW, DH); dots = new Uint32Array(img.data.buffer); }
-      dots[at] = rgba; dirty = true;
+      dots[at] = rgba;
+      if (px < x0d) x0d = px; if (px > x1d) x1d = px; if (py < y0d) y0d = py; if (py > y1d) y1d = py;
     };
     const flushDots = () => {
-      if (!dirty) return;
-      if (!scratch) { scratch = document.createElement('canvas'); scratch.width = DW; scratch.height = DH; }
-      const sc = scratch.getContext('2d');
-      sc.clearRect(0, 0, DW, DH); sc.putImageData(img, 0, 0);
-      g.setTransform(1, 0, 0, 1, 0, 0); g.drawImage(scratch, 0, 0); g.setTransform(k, 0, 0, k, 0, 0);
-      dots.fill(0); dirty = false;
+      if (x1d < 0) return;
+      const w = x1d - x0d + 1, h = y1d - y0d + 1;
+      B.sc.clearRect(x0d, y0d, w, h); B.sc.putImageData(B.img, 0, 0, x0d, y0d, w, h);
+      g.setTransform(1, 0, 0, 1, 0, 0); g.drawImage(B.scratch, x0d, y0d, w, h, x0d, y0d, w, h); g.setTransform(k, 0, 0, k, 0, 0);
+      for (let y = y0d; y <= y1d; y++) dots.fill(0, y * DW + x0d, y * DW + x1d + 1);
+      x0d = DW; y0d = DH; x1d = y1d = -1;
     };
     // a marker once per device pixel
     const markerFree = (X, i) => {
@@ -263,7 +274,7 @@ function create(canvas, R, opts) {
     const t0 = performance.now();
     if (baseDirty) {   // a new pass for the current view (one still running is dropped)
       baseDirty = false;
-      pass = makePass(back.getContext('2d'), view0(), dpr, true); passView = { ...V }; passT0 = t0;
+      pass = makePass(back.getContext('2d'), view0(), dpr, true, null, true); passView = { ...V }; passT0 = t0;
     }
     if (pass && pass.step(BUDGET_MS)) { pass = null; [front, back] = [back, front]; frontView = passView; if (!paints.done) paints.done = performance.now(); }
     if (!paints.first) paints.first = performance.now();
