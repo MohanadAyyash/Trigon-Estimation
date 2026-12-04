@@ -4,7 +4,8 @@
 // and every saved quantity comes from the server.
 //
 //   TVTools.create({ canvas, toScreen(p) -> [sx, sy] | null, toPage(sx, sy) -> p | null, requestDraw(), axisLock, alive(),
-//                    cursor() -> p | null, overlay() -> { saved, cals, region }, onChange(tools), onFinish(kind, data) })
+//                    cursor() -> p | null, overlay() -> { saved, cals, region }, onChange(tools), onFinish(kind, data),
+//                    pending() -> Promise | null (a click still on its way: Enter and double-click finish after it) })
 //   tools.drawSavedAt(ctx, toScreen, more) -> [{ id, no, colour }]: the saved measurements and calibrations alone (the
 //     screen's own drawing, no shape being drawn) through another projection, e.g. an offscreen export view (batch 4 Task 6);
 //     more: further saved entries after overlay().saved (an export's layer / block / selection measurements)
@@ -274,11 +275,17 @@ function create(o) {
     if (e.key === 'Shift') { shift = e.type === 'keydown'; if (tool) o.requestDraw(); return; }
     if (e.type !== 'keydown' || !tool) return;
     // Enter in a field belongs to the field; Esc cancels from a form's text field too (not from an open list)
-    if (e.key === 'Enter' && !done && !typing(e)) { e.preventDefault(); finish(); }
+    if (e.key === 'Enter' && !done && !typing(e)) { e.preventDefault(); afterClicks(finish); }
     else if (e.key === 'Escape' && !(e.target && e.target.tagName === 'SELECT')) { e.preventDefault(); cancel(); }
   }
   const onBlur = () => { shift = false; };
-  function onDbl(e) { if (tool && !done) { e.preventDefault(); finish(); } }
+  function onDbl(e) { if (tool && !done) { e.preventDefault(); afterClicks(finish); } }
+  // a click still waiting for its exact snap point (o.pending() -> Promise | null, canvas.js) is part of the shape: finish after it
+  function afterClicks(fn) {
+    const p = o.pending && o.pending();
+    if (!p) { fn(); return; }
+    p.then(() => { if (!dead && tool && !done) fn(); });
+  }
   window.addEventListener('keydown', onKey);
   window.addEventListener('keyup', onKey);
   window.addEventListener('blur', onBlur);

@@ -123,6 +123,9 @@ server.listen(0, async () => {
     const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map(m => m[1]), styles = [...html.matchAll(/<link rel="stylesheet" href="([^"]+)"/g)].map(m => m[1]);
     assert.ok(scripts.length >= 10, 'index.html scripts found');
     for (const f of [...scripts, ...styles, ...faces.map(x => '/fonts/' + x), '/index.html', '/brand/logo.svg', '/brand/mark.svg', '/manifest.webmanifest']) assert.ok(SHELL.includes(f), 'sw.js precaches ' + f);
+    // the display file decode worker (started by app.js, not by index.html) is served as JavaScript and precached
+    assert.ok(SHELL.includes('/viewer/decode-worker.js'), 'sw.js precaches the decode worker');
+    assert.match((await fetch(origin + '/viewer/decode-worker.js')).headers.get('content-type'), /^text\/javascript/, 'decode worker content type');
     for (const f of SHELL) { assert.ok(!f.startsWith('/api/'), 'never caches the API: ' + f); assert.strictEqual((await fetch(origin + f)).status, 200, 'app shell file ' + f); }
     // the version is a hash of the app files: the same files give the same version, a changed file (or a changed shared
     // file) a new one; sw.js itself is not part of it
@@ -539,7 +542,9 @@ server.listen(0, async () => {
       const v = window.__tvViewer, [sx, sy] = TV.toScreen(v.view(), x, y), r = v.canvas.getBoundingClientRect();
       return [r.left + sx, r.top + sy];
     }, [x, y]);
-    const frame = () => page.evaluate(() => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f))));
+    // two frames, then the DXF viewer idle: its drawing pass done, no exact snap vertex on its way, no click waiting for one
+    const frame = () => page.evaluate(() => new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f)))
+      .then(() => window.__tvViewer && window.__tvViewer.whenIdle ? window.__tvViewer.whenIdle() : null));
     const nSel = async () => Number(await page.getAttribute('#tv-selected', 'data-n'));
     const clickAt = async (x, y, mods) => {
       await page.locator('#tv-canvas').scrollIntoViewIfNeeded();   // a click elsewhere (Link) may have scrolled the page
@@ -554,6 +559,7 @@ server.listen(0, async () => {
       await page.waitForSelector(D + ' #tv-canvas[data-ready="1"]');
       await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
       await frame();
+      assert.strictEqual(await page.evaluate(() => window.__tvDecode && window.__tvDecode.worker), true, 'decoded in the worker');
     };
     // a display file the server refuses (409): its reason in a banner, the rest of the tab keeps working
     await page.route('**/api/drawings/*/render', r => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'display not available for this drawing: test reason' }) }));
@@ -562,7 +568,8 @@ server.listen(0, async () => {
     assert.ok((await page.textContent(D + ' #tv-error')).includes('display not available for this drawing: test reason'), 'refusal shown');
     assert.ok(await page.$(D + ' #dw-layers') && await page.isEnabled(D + ' #tv-open'), 'the tab keeps working; Open can be tried again');
     await page.unroute('**/api/drawings/*/render');
-    { const i = errors.findIndex(x => x.startsWith('Failed to load resource') && x.includes('409 (Conflict)')); assert.ok(i >= 0, 'display refusal logged'); errors.splice(i, 1); }
+    // the display file is fetched by the decode worker: its console (and the browser's 409 line) is the worker's, not the page's
+    { const i = errors.findIndex(x => x.startsWith('Failed to load resource') && x.includes('409 (Conflict)')); if (i >= 0) errors.splice(i, 1); }
     // final review item 10: a 500 from render, or a failure while the viewer is built: back to Open with the message
     await page.route('**/api/drawings/*/render', r => r.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'internal error' }) }));
     await page.click(D + ' #tv-open');
@@ -570,7 +577,7 @@ server.listen(0, async () => {
     assert.ok((await page.textContent(D + ' #tv-error')).includes('internal error'), '500 shown');
     assert.ok(await page.isEnabled(D + ' #tv-open'), 'Open can be tried again after a 500');
     await page.unroute('**/api/drawings/*/render');
-    { const i = errors.findIndex(x => x.startsWith('Failed to load resource') && x.includes('500')); assert.ok(i >= 0, '500 logged'); errors.splice(i, 1); }
+    { const i = errors.findIndex(x => x.startsWith('Failed to load resource') && x.includes('500')); if (i >= 0) errors.splice(i, 1); }   // the worker's, as above
     await page.evaluate(() => { window.__tvCreateReal = TVCanvas.create; TVCanvas.create = () => { throw new Error('test engine failure'); }; });
     await page.click(D + ' #tv-open');
     await page.waitForSelector(D + ' #tv-error');
@@ -1785,6 +1792,34 @@ server.listen(0, async () => {
         const TMn = require('./lib/takeoff/manual.js');
         assert.strictEqual(gm.qty, TMn.manualQty({ tool: 'polyline', pts: [A, B] }, { scale: 1 }).qty, 'qty of the exact points');
         await ok(call('DELETE', 'measurements/' + gm.id, null, admin), 'tidy');
+        // a click before its exact vertex has come (a slow server): the click waits for it, and the double-click finishes
+        // the shape after it, with the exact point
+        await page.route('**/api/drawings/*/vertices*', async r => { await new Promise(f => setTimeout(f, 400)); await r.continue(); });
+        const C = [B[0] + 2.5, B[1] - 1.25];
+        await page.click('#tl-polyline');
+        await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+        { const [sx, sy] = await at(...A); await page.mouse.move(sx + 3, sy - 2); await frame(); await page.mouse.click(sx + 3, sy - 2); }   // A: known already
+        { const [sx, sy] = await at(...C); await page.mouse.move(sx - 2, sy + 3); await page.mouse.dblclick(sx - 2, sy + 3); }
+        assert.ok(await page.evaluate(() => !!window.__tvViewer.pending()), 'the click waits for its exact vertex');
+        await page.waitForSelector(D + ' #lk-form');
+        assert.deepStrictEqual(await page.evaluate(() => window.__tvTools.geom()), { tool: 'polyline', pts: [A, C] }, 'exact vertex after the wait');
+        await page.unroute('**/api/drawings/*/vertices*');
+        // the server refuses the exact vertex: the click is not used (never an approximate point), and the page says so
+        await page.click('#lk-cancel');
+        await page.click('#tv-close'); await openViewer();   // a new viewer: no exact vertex known yet
+        const nErr = errors.length;
+        await page.route('**/api/drawings/*/vertices*', r => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'the drawing was read again since it was opened: open the viewer again' }) }));
+        await page.click('#tl-polyline');
+        { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }
+        await page.waitForFunction(() => /exact point could not be read/.test((document.querySelector('#flash') || {}).textContent || ''));
+        await frame();
+        await page.unroute('**/api/drawings/*/vertices*');
+        assert.ok(errors.splice(nErr).every(x => x.includes('409 (Conflict)')), 'only the refused vertex requests are logged');
+        { const [sx, sy] = await at(...A); await page.mouse.move(sx + 3, sy - 2); await frame(); await page.mouse.click(sx + 3, sy - 2); }
+        { const [sx, sy] = await at(...B); await page.mouse.move(sx - 2, sy + 3); await frame(); await page.mouse.dblclick(sx - 2, sy + 3); }
+        await page.waitForSelector(D + ' #lk-form');
+        assert.deepStrictEqual(await page.evaluate(() => window.__tvTools.geom()), { tool: 'polyline', pts: [A, B] }, 'the refused click left no point');
+        await page.click('#lk-cancel');
         await page.click('#tv-close');
         db.prepare('DELETE FROM drawings WHERE id=?').run(gid);
       }

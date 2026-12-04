@@ -987,12 +987,32 @@
     } catch (e) { fail(e); }
   }
 
-  // the decoded display file of a DXF drawing (GET /render, gzip: the browser decodes it)
+  // the decoded display file of a DXF drawing (GET /render, gzip: the browser decodes it) -> { R, G (its grid), tag (its
+  // ETag, for the exact vertices) }. Downloaded and decoded in a Web Worker (public/viewer/decode-worker.js) so a large
+  // drawing never blocks the page; on the page itself only where a worker cannot start. window.__tvDecode = how the last
+  // one was decoded ({ worker, ms }: test hook).
   async function fetchRender(did) {
-    const r = await fetch(`/api/drawings/${did}/render`);
-    if (r.status === 401) { me = null; renderLogin(); throw Object.assign(new Error('signed out'), { status: 401 }); }
+    const url = `/api/drawings/${did}/render`;
+    const signedOut = () => { me = null; renderLogin(); return Object.assign(new Error('signed out'), { status: 401 }); };
+    let w = null;
+    try { w = new Worker('/viewer/decode-worker.js'); } catch (e) { w = null; }
+    if (w) {
+      const m = await new Promise(ok => {
+        w.onmessage = ev => ok(ev.data);
+        w.onerror = ev => { ev.preventDefault(); ok({ ok: false, status: 0, error: ev.message || 'decode worker failed', noWorker: true }); };
+        w.postMessage({ url });
+      });
+      w.terminate();
+      if (m.ok) { window.__tvDecode = { worker: true, ms: m.ms }; return { R: TV.hydrate(m.raw), G: m.grid, tag: m.tag }; }
+      if (m.status === 401) throw signedOut();
+      if (!m.noWorker) throw Object.assign(new Error(m.error), { status: m.status });
+    }
+    const r = await fetch(url);
+    if (r.status === 401) throw signedOut();
     if (!r.ok) { let j = null; try { j = await r.json(); } catch (e) { j = null; } throw new Error((j && j.error) || r.statusText || String(r.status)); }
-    return TV.decodeRender(await r.arrayBuffer());
+    const tag = r.headers.get('ETag'), R = TV.decodeRender(await r.arrayBuffer());
+    window.__tvDecode = { worker: false };
+    return { R, G: null, tag };
   }
   // canLink: a selection can be linked (editable, units confirmed); editable: the measuring tools are shown
   // cmp: { under: a drawing row, on } draws that version in grey under this one, with a toggle (display only)
@@ -1021,9 +1041,9 @@
       const tok = routeTok;
       openBtn.disabled = true;
       sec.replaceChildren(title(), h('p', { class: 'muted', id: 'tv-loading' }, t('loading')));
-      let R, RU = null, underErr = null;
+      let R, RU = null, RG = null, underErr = null;
       try {
-        R = await fetchRender(d.id);
+        RG = await fetchRender(d.id); R = RG.R;
         if (tok !== routeTok) return;
       } catch (e) {
         if (tok !== routeTok || e.status === 401) return;
@@ -1031,6 +1051,7 @@
       }
       // the other version: a failure leaves this one shown alone, and says why
       if (cmp && cmp.under) { try { RU = await fetchRender(cmp.under.id); } catch (e) { if (e.status === 401) return; underErr = e.message; } }
+      const RUG = RU; RU = RU && RU.R;
       if (tok !== routeTok) return;
       const underCb = RU ? h('input', { type: 'checkbox', id: 'tv-under', checked: !!cmp.on, onchange: () => eng.setUnder(underCb.checked) }) : null;
       const canvas = h('canvas', { id: 'tv-canvas' });
@@ -1115,7 +1136,7 @@
       const showCursor = w => { cursor.textContent = iso('X ' + w[0].toFixed(3) + '  Y ' + w[1].toFixed(3) + (units ? ' ' + units : '')); };
       const showHover = i => {
         if (i < 0) return hover.replaceChildren();
-        hover.replaceChildren(t('dw_layer') + ': ', h('span', { dir: 'auto' }, R.layers[R.layer[i]].name), ' · ' + kindName(R.kind[i]) + ' · ' + t('tv_handle') + ' ', h('code', null, R.handles[i]));
+        hover.replaceChildren(t('dw_layer') + ': ', h('span', { dir: 'auto' }, R.layers[R.layer[i]].name), ' · ' + kindName(R.kind[i]) + ' · ' + t('tv_handle') + ' ', h('code', null, R.handle(i)));
       };
       const showSel = () => {
         const idx = eng.selection();
@@ -1136,6 +1157,10 @@
         for (const fn of selListeners) fn();
       };
       const eng = TVCanvas.create(canvas, R, { alive: () => tok === routeTok, onSelect: showSel, onHover: showHover, under: RU, underOn: !!(cmp && cmp.on),
+        grid: RG.G, underGrid: RUG && RUG.G,
+        // exact vertices for the snap (R7), a few at a time from the server's vertex file
+        vertices: async slots => (await api('GET', `drawings/${d.id}/vertices?tag=${encodeURIComponent(RG.tag || '')}&q=${slots.join(',')}`)).vertices,
+        onSnapError: e => flash(t('tv_snap_failed') + ': ' + srvMsg(e.message), 'warn'),
         onCursor: w => { showCursor(w); cur = w; },
         // a measuring tool: the snap point when Snap is on (TV.snap: the exact true vertex, R7), else the cursor
         onClick: (w, e, snap) => { if (mp) mp.tools.pick(snap ? [snap.x, snap.y] : w, e); },
@@ -1155,7 +1180,7 @@
           const idx = TV.measurementIndices(R, m, handles);
           return { m, idx, at: idx.length ? TV.firstPoint(R, idx[0]) : null };
         })),
-        eng: { canvas, toScreen: p => eng.toScreen(p[0], p[1]), toPage: (x, y) => eng.toPage(x, y), requestDraw: () => eng.requestDraw(), exportFrame: (whole, extra) => eng.exportFrame(whole, extra),
+        eng: { canvas, toScreen: p => eng.toScreen(p[0], p[1]), toPage: (x, y) => eng.toPage(x, y), requestDraw: () => eng.requestDraw(), exportFrame: (whole, extra) => eng.exportFrame(whole, extra), pending: () => eng.pending(),
           setToolMode: on => { if (on) endCapture(); eng.setTool(on); if (on && !snapCb.checked) { snapCb.checked = true; eng.setSnap(true); } } } });
       barBox.replaceWith(mp.bar || '');
       infoBox.replaceWith(mp.info);
@@ -1231,7 +1256,7 @@
         srcBtn('lg-src-box', t('lg_src_box'), () => wait('box', t('lg_drag_box'), r => { reset('box'); st.rect = r; run(); })),
         srcBtn('lg-src-pick', t('lg_src_pick'), () => wait('pick', t('lg_click_sample'), i => {
           if (i < 0) return say(t('lg_no_hit'), 'warn small');
-          reset('sample'); st.handle = R.handles[i]; run();
+          reset('sample'); st.handle = R.handle(i); run();
         })),
         srcBtn('lg-src-cat', t('lg_src_cat'), () => { endWait(); reset('catalogue'); run(); }),
         srcBtn('lg-excl-add', t('lg_exclude_add'), () => addExclude()), exclList,
@@ -1868,7 +1893,7 @@
   // c: { d (with id), kind: 'dxf'|'pdf'|'image', unit (label of a drawing/page unit), editable, rows, savedOf(), refreshList(),
   //      alive(), cursor(), axisLock, dxfScale() (DXF), cals, units (PDF/image), tender (T), listed() (every measurement of the
   //      drawings shown, with its list number no: the PNG legend), dxfMarks(listed) -> Promise<[{ m, idx, at }]> (DXF),
-  //      eng: { canvas, toScreen(p), toPage(sx, sy), requestDraw(), setToolMode(on), exportFrame(whole, extra) } }
+  //      eng: { canvas, toScreen(p), toPage(sx, sy), requestDraw(), setToolMode(on), exportFrame(whole, extra), pending() (DXF) } }
   // -> { bar (null when read only), info, tools, draw(ctx), exportPng(whole), destroy() }
   function measurePanel(c) {
     const raster = c.kind !== 'dxf';
@@ -2040,7 +2065,7 @@
       real.focus();
     }
 
-    const tools = TVTools.create({ canvas: c.eng.canvas, toScreen: c.eng.toScreen, toPage: c.eng.toPage, requestDraw: c.eng.requestDraw, axisLock: !!c.axisLock,
+    const tools = TVTools.create({ canvas: c.eng.canvas, toScreen: c.eng.toScreen, toPage: c.eng.toPage, requestDraw: c.eng.requestDraw, axisLock: !!c.axisLock, pending: c.eng.pending,
       alive: c.alive, cursor: c.cursor, onFinish,
       onNote: (k, n) => say(k === 'same_point' ? t('tl_same_point') : k === 'drag' ? t('tl_drag_ignored') : t('tl_need_points', { n }), 'warn small'),
       overlay: () => ({

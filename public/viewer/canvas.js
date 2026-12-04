@@ -5,10 +5,21 @@
 //   TVCanvas.create(canvas, R, { alive, onSelect, onHover, onCursor, onClick, onDrag, onDraw }) -> viewer
 //   TVCanvas.layerColor(aci) -> '#rrggbb' readable on the dark background
 //
-// Drawing: only TV.visible() entities, one draw per animation frame at most. The entities go into a cached base layer
-// (redrawn when the view, layers or selection change); hover outline, snap marker and rubber band are drawn over it.
+// Drawing (a drawing of 1M entities must never block the page): the entities go into a cached base layer, drawn again when
+// the view, layers or selection change, in passes of at most BUDGET_MS per animation frame (progressive). Until a pass
+// is done the screen shows the last complete base moved to the new view (for SHOW_OLD_MS; then the pass as far as it got).
+// Level of detail: an entity smaller than TINY_PX on screen is one dot (one per device pixel), a run of points closer than
+// half a pixel is one point, and a marker is drawn once per pixel; zoomed in, everything is drawn in full. Hover outline,
+// snap marker and rubber band are drawn over the base. opts.grid / opts.underGrid: TV.buildGrid of R / opts.under, when
+// built already (the decode worker); else built here.
 // window.__tvLastFrameMs = the last frame's duration (test hook). destroy() removes every listener; when alive() turns
-// false (the page changed), the next frame destroys the viewer.
+// false (the page changed), the next frame destroys the viewer. whenIdle() -> Promise once nothing is drawing, no exact
+// vertex is on its way and no click waits for one (tests).
+// Snap (R7): TV.snap gives the nearest target from the display file; its exact coordinates come from opts.vertices(slots)
+// -> Promise<[[x, y], …]> (GET /drawings/:id/vertices), kept in a cache. Hovering asks for them at once (the marker sits on
+// the display point meanwhile); a tool click whose exact point is not known yet waits for it (later clicks queue behind
+// it; pending() -> that Promise, or null: tools.js finishes a shape after it). A failed request drops the click and calls
+// opts.onSnapError(error): never an approximate point in a saved shape.
 // Measuring tools (public/viewer/tools.js, batch 3 Task 6): setTool(true) gives the left button to the tool: a click calls
 // onClick(world point, event, snap) with snap = the snap point at the click (TV.snap, exact true vertex) when Snap is on,
 // a left drag calls onDrag(world start, world end, event); nothing is selected. onDraw(ctx, viewer) is called each frame
@@ -32,6 +43,11 @@ const BG = '#1e1e1e', UNDER = '#6b6b6b', LIGHT = '#e0e0e0', SEL = '#ffa726', HI 
 const KIND_CLOSED = 1, KIND_INSERT = 2, KIND_TEXT = 3, KIND_NESTED = 5;
 const CLICK_PX = 5, SNAP_PX = 10, DRAG_PX = 3;
 const EXPORT_LONG = 1400;   // an export of the whole drawing: the long side in CSS px (the device px follow from the page's k)
+const BUDGET_MS = 12;       // drawing per animation frame (the rest of the frame is the page's)
+const SHOW_OLD_MS = 250;    // a pass not done after this long is shown as far as it got
+const TINY_PX = 0.5;        // an entity smaller than this on screen (both sides) is one dot
+const CHUNK = 2048;         // entities per stroke
+const VCACHE_MAX = 50000;   // exact vertices kept
 
 // relative luminance (WCAG) of #rrggbb
 function lum(hex) {
@@ -49,7 +65,7 @@ function layerColor(aci) {
 function create(canvas, R, opts) {
   const TV = window.TV, o = opts || {}, n = R.n;
   window.__tvCreated = (window.__tvCreated || 0) + 1;   // test hook: engines created
-  const G = TV.buildGrid(R);
+  const G = o.grid || TV.buildGrid(R);
   const layerOn = new Uint8Array(R.layers.length);
   R.layers.forEach((l, i) => { layerOn[i] = l.off || l.frozen ? 0 : 1; });
   const colors = R.layers.map(l => layerColor(l.color));
@@ -59,8 +75,13 @@ function create(canvas, R, opts) {
   let V = null, fitScale = 1, W = 0, H = 0, dpr = 1;
   let mode = 'select', toolOn = false, snapOn = false, mouse = null, moved = false, hover = -1, snapPt = null, band = null, drag = null;
   let baseDirty = true, raf = 0, dead = false;
-  const base = document.createElement('canvas'), ctx = canvas.getContext('2d'), bctx = base.getContext('2d');
-  const U = o.under || null, GU = U ? TV.buildGrid(U) : null, underLayers = U ? Uint8Array.from(U.layers, l => l.off || l.frozen ? 0 : 1) : null;
+  // front: the last complete base (frontView: its view; null: none); back: the pass being drawn
+  let front = document.createElement('canvas'), back = document.createElement('canvas'), frontView = null, pass = null, passView = null, passT0 = 0;
+  const ctx = canvas.getContext('2d');
+  // exact vertices (snap): slot -> [x, y]; slots on their way; queued tool clicks
+  const vcache = new Map(), vflight = new Map();
+  let clickChain = null, clickBusy = 0, idleWaiters = [];
+  const U = o.under || null, GU = U ? o.underGrid || TV.buildGrid(U) : null, underLayers = U ? Uint8Array.from(U.layers, l => l.off || l.frozen ? 0 : 1) : null;
   let underOn = !!(U && o.underOn);
 
   const isPoint = (i, X = R) => X.kind[i] === KIND_INSERT || X.kind[i] === KIND_NESTED || X.kind[i] === KIND_TEXT || X.count[i] === 1;
@@ -71,6 +92,7 @@ function create(canvas, R, opts) {
 
   // one entity's paths into the current path, in CSS pixels; a NaN pair starts a new subpath (X: the display file, R
   // or the previous version's; view: the screen's or an export's)
+  // A point closer than half a pixel to the last one drawn is left out (the last point of a path never is).
   function trace(c, i, X = R, view = V) {
     const s = view.scale, ex = (X.eo[2 * i] - view.ox) * s + view.tx, ey = -(X.eo[2 * i + 1] - view.oy) * s + view.ty;
     const p = X.pts, st = X.start[i], e = st + X.count[i];
@@ -80,62 +102,138 @@ function create(canvas, R, opts) {
       return;
     }
     const closed = X.kind[i] === KIND_CLOSED;
-    let m = 0;
+    let m = 0, lx = 0, ly = 0;
     for (let k = st; k < e; k++) {
       const px = p[2 * k], py = p[2 * k + 1];
       if (px !== px || py !== py) { if (closed && m > 2) c.closePath(); m = 0; continue; }
       const x = ex + px * s, y = ey - py * s;
-      if (m === 0) c.moveTo(x, y); else c.lineTo(x, y);
-      m++;
+      if (m === 0) { c.moveTo(x, y); lx = x; ly = y; m = 1; continue; }
+      const last = k + 1 === e || p[2 * k + 2] !== p[2 * k + 2];
+      if (!last && Math.abs(x - lx) < 0.5 && Math.abs(y - ly) < 0.5) continue;
+      c.lineTo(x, y); lx = x; ly = y; m++;
     }
     if (closed && m > 2) c.closePath();
   }
 
-  const drawBase = () => paint(bctx, view0(), dpr, true);
   const view0 = () => ({ view: V, w: W, h: H });
-  // the drawing of frame f ({ view, w, h }: CSS px) onto context g at k device px per CSS px; marks: the screen's extras
-  // (the previous version underneath, highlighted and selected entities)
-  function paint(g, f, k, marks, extra) {
-    const view = f.view;
-    g.setTransform(1, 0, 0, 1, 0, 0);
-    g.fillStyle = BG; g.fillRect(0, 0, Math.ceil(f.w * k), Math.ceil(f.h * k));
-    g.setTransform(k, 0, 0, k, 0, 0);
+  const hexRGBA = hex => { const v = parseInt(hex.slice(1), 16); return (0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff)) >>> 0; };
+  const slotRGBA = slots.map(hexRGBA), underRGBA = hexRGBA(UNDER);
+  // A drawing pass: frame f ({ view, w, h }: CSS px) onto context g at k device px per CSS px. marks: the screen's extras
+  // (the previous version underneath, highlighted and selected entities, the legend rows); extra: an export's measured
+  // entities. step(ms) draws for about ms and returns true once the whole frame is drawn.
+  function makePass(g, f, k, marks, extra) {
+    const view = f.view, s = view.scale;
     const a = TV.toWorld(view, 0, f.h), b = TV.toWorld(view, f.w, 0);
-    if (marks && U && underOn) {   // the previous version first, in grey: the drawing is drawn over it
-      const uv = TV.visible(GU, U, [a[0], a[1], b[0], b[1]], underLayers);
-      g.beginPath();
-      for (let k = 0; k < uv.length; k++) trace(g, uv[k], U, view);
-      g.lineWidth = 1; g.lineJoin = 'round'; g.strokeStyle = UNDER; g.stroke();
-    }
-    const vis = TV.visible(G, R, [a[0], a[1], b[0], b[1]], layerOn);
-    // bucket by colour (a counting sort), one stroke per colour
-    const cnt = new Uint32Array(slots.length + 1);
-    for (let k = 0; k < vis.length; k++) cnt[slotOf[R.layer[vis[k]]] + 1]++;
-    for (let c = 0; c < slots.length; c++) cnt[c + 1] += cnt[c];
-    const order = new Uint32Array(vis.length), fill = cnt.slice(0, slots.length);
-    for (let k = 0; k < vis.length; k++) order[fill[slotOf[R.layer[vis[k]]]]++] = vis[k];
-    g.lineWidth = 1; g.lineJoin = 'round';
-    for (let c = 0; c < slots.length; c++) {
-      if (cnt[c] === cnt[c + 1]) continue;
-      g.beginPath();
-      for (let k = cnt[c]; k < cnt[c + 1]; k++) trace(g, order[k], R, view);
-      g.strokeStyle = slots[c]; g.stroke();
-    }
-    // the export's measured entities (or the screen's legend rows), each in its measurement's colour
-    for (const x of (marks ? rowMarks : extra) || []) {
-      if (!x.idx.length) continue;
-      g.beginPath();
-      for (let k = 0; k < x.idx.length; k++) trace(g, x.idx[k], R, view);
-      if (x.fill) { g.globalAlpha = 0.15; g.fillStyle = x.colour; g.fill('evenodd'); g.globalAlpha = 1; }
-      g.lineWidth = 2.5; g.strokeStyle = x.colour; g.stroke();
-    }
-    if (!marks) return;
-    for (const [flags, any, colour] of [[hi, nHi, HI], [sel, nSel, SEL]]) {
-      if (!any) continue;
-      g.beginPath();
-      for (let k = 0; k < vis.length; k++) if (flags[vis[k]]) trace(g, vis[k], R, view);
-      g.lineWidth = 2; g.strokeStyle = colour; g.stroke();
-    }
+    const DW = Math.max(1, Math.ceil(f.w * k)), DH = Math.max(1, Math.ceil(f.h * k));
+    // dots of tiny entities (and markers, once per pixel): device pixels, drawn as an image over the strokes of each step
+    let img = null, dots = null, dirty = false, scratch = null;
+    const occ = new Uint8Array(DW * DH);   // 1: a dot, 2: a marker drawn there
+    const dot = (GX, i, rgba) => {   // at the centre of the entity's bbox
+      const bb = GX.bb, sx = ((bb[4 * i] + bb[4 * i + 2]) / 2 + GX.ox - view.ox) * s + view.tx, sy = -((bb[4 * i + 1] + bb[4 * i + 3]) / 2 + GX.oy - view.oy) * s + view.ty;
+      const px = Math.floor(sx * k), py = Math.floor(sy * k);
+      if (px < 0 || py < 0 || px >= DW || py >= DH) return;
+      const at = py * DW + px;
+      if (occ[at] & 1) return;
+      occ[at] |= 1;
+      if (!img) { img = new ImageData(DW, DH); dots = new Uint32Array(img.data.buffer); }
+      dots[at] = rgba; dirty = true;
+    };
+    const flushDots = () => {
+      if (!dirty) return;
+      if (!scratch) { scratch = document.createElement('canvas'); scratch.width = DW; scratch.height = DH; }
+      const sc = scratch.getContext('2d');
+      sc.clearRect(0, 0, DW, DH); sc.putImageData(img, 0, 0);
+      g.setTransform(1, 0, 0, 1, 0, 0); g.drawImage(scratch, 0, 0); g.setTransform(k, 0, 0, k, 0, 0);
+      dots.fill(0); dirty = false;
+    };
+    // a marker once per device pixel
+    const markerFree = (X, i) => {
+      const st = X.start[i], sx = (X.eo[2 * i] - view.ox + X.pts[2 * st]) * s + view.tx, sy = -(X.eo[2 * i + 1] - view.oy + X.pts[2 * st + 1]) * s + view.ty;
+      const px = Math.floor(sx * k), py = Math.floor(sy * k);
+      if (px < 0 || py < 0 || px >= DW || py >= DH) return true;
+      const at = py * DW + px;
+      if (occ[at] & 2) return false;
+      occ[at] |= 2; return true;
+    };
+    const tiny = TINY_PX / s;
+    const lists = Array.from({ length: Math.max(1, slots.length) }, () => new Uint32Array(CHUNK)), lens = new Uint32Array(lists.length);
+    const flagged = [];
+    // one scan over the entities of X (R or the previous version U) in the local rect
+    const scan = (X, GX, on, colourOf, rgbaOf, collect) => {
+      const bb = GX.bb, x0 = a[0] - GX.ox, y0 = a[1] - GX.oy, x1 = b[0] - GX.ox, y1 = b[1] - GX.oy;
+      let i = 0;
+      return deadline => {
+        while (i < X.n) {
+          const end = Math.min(X.n, i + CHUNK);
+          lens.fill(0);
+          for (; i < end; i++) {
+            if (bb[4 * i] !== bb[4 * i] || !on[X.layer[i]]) continue;
+            if (bb[4 * i + 2] < x0 || bb[4 * i] > x1 || bb[4 * i + 3] < y0 || bb[4 * i + 1] > y1) continue;
+            if (collect && (sel[i] || hi[i])) flagged.push(i);
+            const c = colourOf(X.layer[i]);
+            if (isPoint(i, X)) { if (!markerFree(X, i)) continue; }
+            else if (bb[4 * i + 2] - bb[4 * i] < tiny && bb[4 * i + 3] - bb[4 * i + 1] < tiny) { dot(GX, i, rgbaOf(c)); continue; }
+            lists[c][lens[c]++] = i;
+          }
+          for (let c = 0; c < lists.length; c++) {
+            if (!lens[c]) continue;
+            g.beginPath();
+            for (let j = 0; j < lens[c]; j++) trace(g, lists[c][j], X, view);
+            g.strokeStyle = X === R ? slots[c] : UNDER; g.stroke();
+          }
+          if (performance.now() > deadline) return false;
+        }
+        flushDots();
+        return true;
+      };
+    };
+    // entities given by index, in one colour (marks, extra, highlighted, selected)
+    const listPass = (idx, colour, width, fill) => {
+      let j = 0;
+      return deadline => {
+        while (j < idx.length) {
+          const end = Math.min(idx.length, j + 4 * CHUNK);
+          g.beginPath();
+          for (; j < end; j++) trace(g, idx[j], R, view);
+          if (fill) { g.globalAlpha = 0.15; g.fillStyle = colour; g.fill('evenodd'); g.globalAlpha = 1; }
+          g.lineWidth = width; g.strokeStyle = colour; g.stroke();
+          if (performance.now() > deadline) return false;
+        }
+        return true;
+      };
+    };
+    const steps = [];
+    steps.push(() => {
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.fillStyle = BG; g.fillRect(0, 0, DW, DH);
+      g.setTransform(k, 0, 0, k, 0, 0);
+      g.lineWidth = 1; g.lineJoin = 'round';
+      return true;
+    });
+    if (marks && U && underOn) steps.push(scan(U, GU, underLayers, () => 0, () => underRGBA, false), () => { occ.fill(0); return true; });
+    steps.push(scan(R, G, layerOn, l => slotOf[l], c => slotRGBA[c], !!marks && (nSel > 0 || nHi > 0)));
+    for (const x of (marks ? rowMarks : extra) || []) if (x.idx.length) steps.push(listPass(x.idx, x.colour, 2.5, x.fill));
+    if (marks) steps.push(() => {   // the flagged entities, in index order: highlighted, then selected
+      flagged.sort((p, q) => p - q);
+      const h = flagged.filter(i => hi[i]), sl = flagged.filter(i => sel[i]);
+      return [h.length ? listPass(h, HI, 2) : null, sl.length ? listPass(sl, SEL, 2) : null].filter(Boolean);
+    });
+    // a step returns true (done), false (not done: the next step call goes on) or the steps to run next
+    let at = 0;
+    return {
+      step(ms) {
+        const deadline = performance.now() + ms;
+        while (at < steps.length) {
+          g.lineWidth = 1; g.lineJoin = 'round';
+          const r = steps[at](deadline);
+          if (r === false) { flushDots(); return false; }
+          at++;
+          if (Array.isArray(r)) steps.splice(at, 0, ...r);
+          if (performance.now() > deadline && at < steps.length) return false;
+        }
+        return true;
+      },
+    };
   }
   // an export frame: the whole drawing (its bounding box with the view's 5 % margin) or the current view
   function exportFrame(whole, extra) {
@@ -147,7 +245,12 @@ function create(canvas, R, opts) {
       const w = m > 0 && a > 0 ? Math.max(1, Math.round(EXPORT_LONG * a / m)) : EXPORT_LONG, h = m > 0 && b > 0 ? Math.max(1, Math.round(EXPORT_LONG * b / m)) : EXPORT_LONG;
       f = { view: TV.makeView(bb, w, h, R.origin), w, h };
     } else f = { view: { ...V }, w: W, h: H };
-    return { w: f.w, h: f.h, toScreen: p => TV.toScreen(f.view, p[0], p[1]), paint: (g, k) => { paint(g, f, k, false, extra); return Promise.resolve(); } };
+    // drawn in steps, the page kept responsive between them
+    const paint = async (g, k) => {
+      const ps = makePass(g, f, k, false, extra);
+      while (!ps.step(30)) await new Promise(r => setTimeout(r, 0));
+    };
+    return { w: f.w, h: f.h, toScreen: p => TV.toScreen(f.view, p[0], p[1]), paint };
   }
 
   function frame() {
@@ -155,15 +258,25 @@ function create(canvas, R, opts) {
     if (dead) return;
     if (o.alive && !o.alive()) { destroy(); return; }
     const t0 = performance.now();
-    if (baseDirty) { drawBase(); baseDirty = false; }
+    if (baseDirty) {   // a new pass for the current view (one still running is dropped)
+      baseDirty = false;
+      pass = makePass(back.getContext('2d'), view0(), dpr, true); passView = { ...V }; passT0 = t0;
+    }
+    if (pass && pass.step(BUDGET_MS)) { pass = null; [front, back] = [back, front]; frontView = passView; }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(base, 0, 0);
+    if (!pass) ctx.drawImage(front, 0, 0);
+    else if (frontView && t0 - passT0 < SHOW_OLD_MS) {   // the last complete base, moved to the current view
+      const r = V.scale / frontView.scale, dx = (V.tx - frontView.tx * r) * dpr, dy = (V.ty - frontView.ty * r) * dpr;
+      ctx.fillStyle = BG; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(front, dx, dy, front.width * r, front.height * r);
+    } else ctx.drawImage(back, 0, 0);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (moved) {
       moved = false;
       const w = mouse ? TV.toWorld(V, mouse[0], mouse[1]) : null;
       const h = w && !drag ? TV.hitTest(G, R, w[0], w[1], tol(CLICK_PX), layerOn) : -1;
-      snapPt = w && snapOn && !drag ? TV.snap(G, R, w[0], w[1], tol(SNAP_PX), layerOn) : null;
+      snapPt = w && snapOn && !drag ? TV.snap(G, R, w[0], w[1], tol(SNAP_PX), layerOn, exact) : null;
+      if (snapPt && snapPt.slots) want(snapPt.slots).then(() => { moved = true; schedule(); }, () => { /* the click asks again and says why */ });
       if (h !== hover) { hover = h; if (o.onHover) o.onHover(hover); }
     }
     if (hover >= 0 && layerOn[R.layer[hover]]) {
@@ -187,10 +300,44 @@ function create(canvas, R, opts) {
     }
     if (o.onDraw) o.onDraw(ctx, api);
     window.__tvLastFrameMs = performance.now() - t0;
+    if (pass) schedule(); else settle();
   }
   function schedule(full) {
     if (full) baseDirty = true;
     if (!raf && !dead) raf = requestAnimationFrame(frame);
+  }
+  const idle = () => dead || (!raf && !pass && !baseDirty && !vflight.size && !clickBusy);
+  function settle() { if (idle() && idleWaiters.length) { const w = idleWaiters; idleWaiters = []; for (const f of w) f(); } }
+
+  // ---- exact vertices (snap) ----
+  const exact = q => vcache.get(q);
+  // the exact vertices of these slots into the cache -> Promise (one request for the ones not asked for yet)
+  function want(slots) {
+    const need = slots.filter(q => !vcache.has(q) && !vflight.has(q)), waits = slots.filter(q => vflight.has(q)).map(q => vflight.get(q));
+    if (need.length) {
+      if (!o.vertices) return Promise.reject(new Error('no exact vertices'));
+      const p = Promise.resolve().then(() => o.vertices(need)).then(list => {
+        if (!Array.isArray(list) || list.length !== need.length) throw new Error('exact vertices: unexpected reply');
+        if (vcache.size > VCACHE_MAX) vcache.clear();
+        need.forEach((q, j) => vcache.set(q, list[j]));
+      }).finally(() => { for (const q of need) vflight.delete(q); settle(); });
+      for (const q of need) vflight.set(q, p);
+      waits.push(p);
+    }
+    return Promise.all(waits);
+  }
+  // a tool click: the snap point at w (exact), else the click itself; queued behind earlier clicks still waiting
+  function toolClick(w, e, t) {
+    const run = sp => { if (!dead && o.onClick) o.onClick(w, e, sp); };
+    const sp = snapOn ? TV.snap(G, R, w[0], w[1], t, layerOn, exact) : null;
+    if (!clickBusy && !(sp && sp.slots)) { run(sp); return; }
+    clickBusy++;
+    clickChain = (clickChain || Promise.resolve()).then(async () => {
+      let s2 = sp;
+      if (sp && sp.slots) { await want(sp.slots); s2 = TV.snap(G, R, w[0], w[1], t, layerOn, exact); }
+      if (s2 && s2.slots) throw new Error('exact vertex not available');
+      run(s2);
+    }).catch(err => { if (o.onSnapError && !dead) o.onSnapError(err); }).finally(() => { if (--clickBusy === 0) clickChain = null; settle(); });
   }
 
   function resize() {
@@ -198,8 +345,9 @@ function create(canvas, R, opts) {
     if (!w || !h) return;
     dpr = window.devicePixelRatio || 1;
     W = w; H = h;
-    canvas.width = base.width = Math.round(w * dpr);
-    canvas.height = base.height = Math.round(h * dpr);
+    canvas.width = front.width = back.width = Math.round(w * dpr);
+    canvas.height = front.height = back.height = Math.round(h * dpr);
+    frontView = null; pass = null;   // resized canvases are empty
     if (!V) fit();
     schedule(true);
   }
@@ -233,7 +381,7 @@ function create(canvas, R, opts) {
   const indices = flags => { const out = []; for (let i = 0; i < n; i++) if (flags[i]) out.push(i); return Uint32Array.from(out); };
   // handle -> every index that has it (a malformed file can repeat a handle; the server selects all of them too)
   const byHandle = () => {
-    if (!handleIdx) { handleIdx = new Map(); R.handles.forEach((hd, i) => { const l = handleIdx.get(hd); if (l) l.push(i); else handleIdx.set(hd, [i]); }); }
+    if (!handleIdx) { handleIdx = new Map(); for (let i = 0; i < n; i++) { const hd = R.handle(i), l = handleIdx.get(hd); if (l) l.push(i); else handleIdx.set(hd, [i]); } }
     return handleIdx;
   };
 
@@ -272,7 +420,7 @@ function create(canvas, R, opts) {
     if (!d || d.pan) return;
     if (d.tool) {   // a measuring tool: a click is a point (snapped when Snap is on), a drag a rectangle
       const w = TV.toWorld(V, d.x0, d.y0);
-      if (!d.moved) { if (o.onClick) o.onClick(w, e, snapOn ? TV.snap(G, R, w[0], w[1], tol(SNAP_PX), layerOn) : null); }
+      if (!d.moved) toolClick(w, e, tol(SNAP_PX));
       else if (o.onDrag) { const [x, y] = pos(e); o.onDrag(w, TV.toWorld(V, x, y), e); }
       return;
     }
@@ -311,7 +459,8 @@ function create(canvas, R, opts) {
     if (dead) return;
     dead = true;
     if (raf) cancelAnimationFrame(raf);
-    raf = 0;
+    raf = 0; pass = null;
+    settle();
     canvas.removeEventListener('wheel', onWheel, { passive: false });
     canvas.removeEventListener('mousedown', onDown);
     canvas.removeEventListener('mousemove', onMove);
@@ -333,7 +482,10 @@ function create(canvas, R, opts) {
     toScreen: (x, y) => V ? TV.toScreen(V, x, y) : null,
     toPage: (sx, sy) => V ? TV.toWorld(V, sx, sy) : null,
     setSnap(on) { snapOn = !!on; moved = true; if (!snapOn) snapPt = null; schedule(); },
-    snapPoint: () => snapPt,
+    // the snap marker's point ({ x, y, kind }: exact once its vertex has come; until then the display point)
+    snapPoint: () => snapPt && { x: snapPt.x, y: snapPt.y, kind: snapPt.kind },
+    pending: () => clickBusy ? clickChain : null,
+    whenIdle: () => new Promise(f => { idleWaiters.push(f); settle(); }),
     layerOn: i => layerOn[i] === 1,
     // a hidden layer leaves the selection (nothing invisible is ever linked)
     setLayers(list, on) {
@@ -343,7 +495,7 @@ function create(canvas, R, opts) {
     },
     selection: () => indices(sel),
     // each handle once: entities that share a handle (a malformed file) are one handle to the server, which takes them all
-    selectedHandles: () => [...new Set(Array.from(indices(sel), i => R.handles[i]))],
+    selectedHandles: () => [...new Set(Array.from(indices(sel), i => R.handle(i)))],
     clear() { sel.fill(0); hi.fill(0); nSel = nHi = 0; changed(); },
     // a saved selection's entities, read only (another colour, not part of the selection); the view fits them and their
     // hidden layers are turned on -> { n: entities found, layersOn: indices of the layers turned on }
@@ -365,7 +517,7 @@ function create(canvas, R, opts) {
     marks: () => rowMarks.map(x => ({ n: x.idx.length, colour: x.colour })),
     // every entity holding one of the handles, in index order
     indicesOf(handles) { const m = byHandle(), out = new Set(); for (const hd of handles) for (const i of m.get(hd) || []) out.add(i); return [...out].sort((a, b) => a - b); },
-    highlightedHandles: () => Array.from(indices(hi), i => R.handles[i]),
+    highlightedHandles: () => Array.from(indices(hi), i => R.handle(i)),
     setUnder(on) { underOn = !!(U && on); schedule(true); },
     exportFrame,
     underOn: () => underOn,
