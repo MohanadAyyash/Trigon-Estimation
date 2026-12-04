@@ -325,7 +325,7 @@ function create(canvas, R, opts) {
   function settle() { if (idle() && idleWaiters.length) { const w = idleWaiters; idleWaiters = []; for (const f of w) f(); } }
 
   // ---- exact vertices (snap) ----
-  const exact = q => vcache.get(q);
+  const exact = q => { const v = vcache.get(q); if (v && vcache.size > VCACHE_MAX / 2) { vcache.delete(q); vcache.set(q, v); } return v; };   // used: newest
   // the exact vertices of these slots into the cache -> Promise (one request for the ones not asked for yet)
   function want(slots) {
     const need = slots.filter(q => !vcache.has(q) && !vflight.has(q)), waits = slots.filter(q => vflight.has(q)).map(q => vflight.get(q));
@@ -333,7 +333,7 @@ function create(canvas, R, opts) {
       if (!o.vertices) return Promise.reject(new Error('no exact vertices'));
       const p = Promise.resolve().then(() => o.vertices(need)).then(list => {
         if (!Array.isArray(list) || list.length !== need.length) throw new Error('exact vertices: unexpected reply');
-        if (vcache.size > VCACHE_MAX) vcache.clear();
+        if (vcache.size > VCACHE_MAX) { let k = vcache.size - VCACHE_MAX * 0.9; for (const q of vcache.keys()) { if (k-- <= 0) break; vcache.delete(q); } }   // the oldest go
         need.forEach((q, j) => { vcache.set(q, list[j]); vfailed.delete(q); });
       }, err => { for (const q of need) vfailed.add(q); throw err; }).finally(() => { for (const q of need) vflight.delete(q); moved = true; schedule(); });   // the snap again, with them (idle after that frame)
       for (const q of need) vflight.set(q, p);

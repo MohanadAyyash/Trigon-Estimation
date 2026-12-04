@@ -306,6 +306,20 @@ assert.ok(ACI.every(c => /^#[0-9a-f]{6}$/.test(c)));
   assert.deepStrictEqual(H.handles, R.handles);
   assert.deepStrictEqual(Array.from(H.eo), Array.from(R.eo));
 }
+// review round 1: runs are shared only with an equal earlier run that ends before the new one starts; every run hashed
+// alike (a forced collision) still gives every entity its own points
+{
+  // I1's marker run [(0, 0)] followed by Z1, a zero-length line [(0, 0), (0, 0)]: comparing Z1 with I1's run would read
+  // into Z1's own points, then drop them (L4 overwrites them)
+  const d = parseDxf(dxf([...sec('BLOCKS', block('B', [])), ...ents([...insert('I1', 'B', 'MH', 9, 9), ...line('Z1', 'K', 7, 7, 7, 7), ...line('L4', 'K', 3, 4, 0, 0),
+    ...lwp('P1', [[0, 0], [1, 0], [1, 1], [0, 1]], false), ...line('L1', 'K', 0, 0, 1, 0), ...line('L2', 'K', 5, 5, 6, 5), ...lwp('P2', [[0, 0], [1, 0], [1, 1]], false), ...line('L3', 'K', 0, 0, 0, 7)])]));
+  const f = flatten(d, { withSegs: true });
+  const pointsOf = b => { const X = TV.decodeRender(b.render.buffer, b.render.byteOffset, b.render.length); return Array.from({ length: X.n }, (_, i) => Array.from(X.pts.subarray(2 * X.start[i], 2 * (X.start[i] + X.count[i])))); };
+  const plain = pointsOf(buildRenderFiles(d, f)), forced = pointsOf(buildRenderFiles(d, f, { _hash: () => 7 }));
+  assert.deepStrictEqual(forced, plain, 'the same points per entity with every run hashed alike');
+  const X = TV.decodeRender(...(b => [b.render.buffer, b.render.byteOffset, b.render.length])(buildRenderFiles(d, f, { _hash: () => 7 })));
+  assert.strictEqual(X.start[5], X.start[4], 'L2 shares L1\'s run (same offsets)');
+}
 // handles with non-ASCII text (a malformed file) still line up
 {
   const R = load(ents([...line('Ä1', 'K', 0, 0, 1, 0), ...line('B2', 'K', 0, 1, 1, 1), ...line('ج3', 'K', 0, 2, 1, 2)]));
