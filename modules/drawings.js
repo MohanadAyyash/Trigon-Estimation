@@ -1312,14 +1312,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS calibrations_page ON calibrations(drawing_id) 
     return true;
   }
 
-  // GET /drawings/:id/vertices?tag=<the display file's ETag>&q=<slot>,<slot>… -> { vertices: [[x, y], …] }: the exact world
-  // coordinates of those true vertices (slots: lib/dxf/render.js, vertex file), for the viewer's snap (R7). A tag that is not
-  // the current display file's (the drawing was parsed again since the viewer opened it): 409, open it again.
+  // GET /drawings/:id/vertices?v=<the display file's header.parser>&q=<slot>,<slot>… -> { vertices: [[x, y], …] }: the exact
+  // world coordinates of those true vertices (slots: lib/dxf/render.js, vertex file), for the viewer's snap (R7). A v that is
+  // not this parser version (the drawing was parsed again since the viewer opened it): 409, open it again. (Not the ETag:
+  // a proxy may drop or weaken it.)
   const MAX_VERTEX_SLOTS = 256;
   async function serveVertices(res, url, d) {
     if (d.status !== 'ready') bad(`drawing is ${d.status}: nothing to show yet`, 409);
-    const sha = d.sha256, tag = url.searchParams.get('tag'), qs = String(url.searchParams.get('q') || '').split(',');
-    if (tag !== renderTag(sha)) bad('the drawing was read again since it was opened: open the viewer again', 409);
+    const sha = d.sha256, v = url.searchParams.get('v'), qs = String(url.searchParams.get('q') || '').split(',');
+    if (v !== String(PARSER_VERSION)) bad('the drawing was read again since it was opened: open the viewer again', 409);
     if (qs.length > MAX_VERTEX_SLOTS || !qs.every(x => /^\d{1,10}$/.test(x))) bad('q must be 1 to ' + MAX_VERTEX_SLOTS + ' vertex numbers');
     let fh;
     try { fh = await fsp.open(verticesFile(sha), 'r'); } catch (e) { summaries.delete(sha); bad('the parsed drawing is missing: open the viewer again', 409); }

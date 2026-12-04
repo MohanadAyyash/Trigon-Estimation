@@ -61,7 +61,7 @@ assert.ok(/new DatabaseSync\(src, \{ readOnly: true \}\)/.test(fs.readFileSync(s
   const name = c => c.repeat(64);
   fs.writeFileSync(path.join(dd, name('a') + '.dxf'), 'first drawing');
   fs.writeFileSync(path.join(dd, name('b') + '.dxf'), 'second drawing');
-  for (const f of [name('a') + '.json.gz', name('a') + '.summary.json.gz', name('a') + '.render.bin.gz', 'tmp-123.dxf', name('c') + '.dxf.tmp', 'notes.dxf', 'ABC.dxf']) fs.writeFileSync(path.join(dd, f), 'cache or junk');
+  for (const f of [name('a') + '.json.gz', name('a') + '.summary.json.gz', name('a') + '.render.bin.gz', name('a') + '.vertices.bin', 'tmp-123.dxf', name('c') + '.dxf.tmp', 'notes.dxf', 'ABC.dxf']) fs.writeFileSync(path.join(dd, f), 'cache or junk');
   let r = run(dir);
   assert.strictEqual(r.status, 0, r.stderr);
   assert.deepStrictEqual(fs.readdirSync(bd).sort(), [name('a') + '.dxf', name('b') + '.dxf'], 'only the .dxf files, no caches, no temp files');

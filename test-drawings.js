@@ -239,11 +239,12 @@ server.listen(0, async () => {
       assert.deepStrictEqual(R.handles, cache.flat.map(f => f.handle), 'one entity per cache entry, same order');
       assert.ok(header.layers.some(l => l.name === 'أسفلت'), 'Arabic layer name round-trips');
       assert.deepStrictEqual(header.blocks, ['MH1']);
-      // the exact vertices, a few at a time: GET /drawings/:id/vertices?tag=<the display file's ETag>&q=<slots> (any reader)
+      // the exact vertices, a few at a time: GET /drawings/:id/vertices?v=<the display file's parser version>&q=<slots> (any reader)
       {
         const vf = path.join(DDIR, d.sha256 + '.vertices.bin');
         assert.strictEqual(fs.statSync(vf).size, 16 * R.nvx, 'the vertex file: 16 bytes per true vertex');
-        const vq = (q, ck = viewer, tag = r1.h.etag) => call('GET', `drawings/${id}/vertices?tag=${encodeURIComponent(tag)}&q=${q}`, null, ck);
+        assert.strictEqual(R.header.parser, PARSER_VERSION, 'the display file names the parser version that wrote it');
+        const vq = (q, ck = viewer, v = R.header.parser) => call('GET', `drawings/${id}/vertices?v=${v}&q=${q}`, null, ck);
         const k2 = R.handles.indexOf('K2'), k1 = R.handles.indexOf('K1');
         const v = await vq(`${R.vxs[k2] + 1},${R.vxs[k2]}`);
         assert.strictEqual(v.s, 200, JSON.stringify(v.j)); assert.deepStrictEqual(v.j, { vertices: [[3000, 4000], [0, 0]] }, 'K2 ends, exact, in the order asked');
@@ -251,10 +252,15 @@ server.listen(0, async () => {
         const all = await vq(Array.from({ length: R.nvx }, (_, k) => k).join(','));
         assert.strictEqual(all.j.vertices.length, R.nvx);
         for (const [q, want] of [[R.nvx, 400], ['1,x', 400], ['', 400], ['-1', 400], [Array(257).fill(0).join(','), 400]]) assert.strictEqual((await vq(q)).s, want, 'q=' + String(q).slice(0, 20));
-        const stale = await vq(0, viewer, `"${d.sha256}-1"`);
+        const stale = await vq(0, viewer, PARSER_VERSION - 1);
         assert.strictEqual(stale.s, 409); assert.match(stale.j.error, /open the viewer again/);
         assert.strictEqual((await vq(0, '')).s, 401);
-        assert.strictEqual((await call('GET', `drawings/99999/vertices?tag=x&q=0`, null, viewer)).s, 404);
+        assert.strictEqual((await call('GET', `drawings/99999/vertices?v=${PARSER_VERSION}&q=0`, null, viewer)).s, 404);
+        // the vertex file gone (removed by hand, a disk problem): 409, never a guess; GET render then parses again
+        const keep = fs.readFileSync(vf); fs.unlinkSync(vf);
+        const gone = await vq(0);
+        assert.strictEqual(gone.s, 409); assert.match(gone.j.error, /the parsed drawing is missing/);
+        fs.writeFileSync(vf, keep);
       }
       const r2 = await getRaw(`drawings/${id}/render`, qs, { 'If-None-Match': r1.h.etag });
       assert.strictEqual(r2.s, 304); assert.strictEqual(r2.b.length, 0); assert.strictEqual(r2.h.etag, r1.h.etag); assert.strictEqual(r2.h['cache-control'], 'private, no-cache');

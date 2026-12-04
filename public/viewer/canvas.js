@@ -538,6 +538,7 @@ function create(canvas, R, opts) {
     setMarks(list) { rowMarks = (list || []).map(x => ({ idx: x.idx, colour: x.colour })); schedule(true); },
     marks: () => rowMarks.map(x => ({ n: x.idx.length, colour: x.colour })),
     // every entity holding one of the handles, in index order
+    handleIndex: () => byHandle(),   // handle -> its entity indices (TV.measurementIndices)
     indicesOf(handles) { const m = byHandle(), out = new Set(); for (const hd of handles) for (const i of m.get(hd) || []) out.add(i); return [...out].sort((a, b) => a - b); },
     highlightedHandles: () => Array.from(indices(hi), i => R.handle(i)),
     setUnder(on) { underOn = !!(U && on); schedule(true); },

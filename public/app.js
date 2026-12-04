@@ -972,7 +972,7 @@
   ]).map((x, k) => [k ? ' · ' : '', ...x]);
   let activeViewer = null;          // { drawingId, highlight(handles, m), close() }
   let viewerOpeners = new Map();    // drawing id -> open(), for "Show" in the measurement list
-  function closeViewer() { const v = activeViewer; activeViewer = null; if (v) v.close(); }
+  function closeViewer() { stopDecoders(); const v = activeViewer; activeViewer = null; if (v) v.close(); }
   async function showSelection(m) {
     try {
       if (!activeViewer || activeViewer.drawingId !== m.drawing_id) {
@@ -987,32 +987,39 @@
     } catch (e) { fail(e); }
   }
 
-  // the decoded display file of a DXF drawing (GET /render, gzip: the browser decodes it) -> { R, G (its grid), tag (its
-  // ETag, for the exact vertices) }. Downloaded and decoded in a Web Worker (public/viewer/decode-worker.js) so a large
-  // drawing never blocks the page; on the page itself only where a worker cannot start. window.__tvDecode = how the last
-  // one was decoded ({ worker, ms }: test hook).
+  // the decoded display file of a DXF drawing (GET /render, gzip: the browser decodes it) -> { R, G (its grid) }.
+  // Downloaded and decoded in a Web Worker (public/viewer/decode-worker.js) so a large drawing never blocks the page; on the
+  // page itself only where the worker script cannot start (no worker, or it failed before saying it is ready). A worker that
+  // fails after that is an error like any other. closeViewer() (leaving the page, another viewer) stops the workers still
+  // running: their fetchRender rejects with e.closed. window.__tvDecode = how the last one was decoded ({ worker, ms }) and
+  // window.__tvDecoders = the workers running (test hooks).
+  const decoders = new Set();
+  window.__tvDecoders = () => decoders.size;
+  function stopDecoders() { for (const x of [...decoders]) x.stop(); }
   async function fetchRender(did) {
     const url = `/api/drawings/${did}/render`;
     const signedOut = () => { me = null; renderLogin(); return Object.assign(new Error('signed out'), { status: 401 }); };
     let w = null;
     try { w = new Worker('/viewer/decode-worker.js'); } catch (e) { w = null; }
     if (w) {
+      let ready = false, x = null;
       const m = await new Promise(ok => {
-        w.onmessage = ev => ok(ev.data);
-        w.onerror = ev => { ev.preventDefault(); ok({ ok: false, status: 0, error: ev.message || 'decode worker failed', noWorker: true }); };
-        w.postMessage({ url });
-      });
-      w.terminate();
-      if (m.ok) { window.__tvDecode = { worker: true, ms: m.ms }; return { R: TV.hydrate(m.raw), G: m.grid, tag: m.tag }; }
+        x = { stop: () => ok({ ok: false, closed: true }) };
+        decoders.add(x);
+        w.onmessage = ev => { if (ev.data && ev.data.ready) { ready = true; w.postMessage({ url }); } else ok(ev.data); };
+        w.onerror = ev => { ev.preventDefault(); ok({ ok: false, status: 0, error: ev.message || 'decode worker failed', noWorker: !ready }); };
+      }).finally(() => { w.terminate(); decoders.delete(x); });
+      if (m.ok) { window.__tvDecode = { worker: true, ms: m.ms }; return { R: TV.hydrate(m.raw), G: m.grid }; }
+      if (m.closed) throw Object.assign(new Error('closed'), { closed: true });
       if (m.status === 401) throw signedOut();
       if (!m.noWorker) throw Object.assign(new Error(m.error), { status: m.status });
     }
     const r = await fetch(url);
     if (r.status === 401) throw signedOut();
     if (!r.ok) { let j = null; try { j = await r.json(); } catch (e) { j = null; } throw new Error((j && j.error) || r.statusText || String(r.status)); }
-    const tag = r.headers.get('ETag'), R = TV.decodeRender(await r.arrayBuffer());
+    const R = TV.decodeRender(await r.arrayBuffer());
     window.__tvDecode = { worker: false };
-    return { R, G: null, tag };
+    return { R, G: null };
   }
   // canLink: a selection can be linked (editable, units confirmed); editable: the measuring tools are shown
   // cmp: { under: a drawing row, on } draws that version in grey under this one, with a toggle (display only)
@@ -1047,10 +1054,11 @@
         if (tok !== routeTok) return;
       } catch (e) {
         if (tok !== routeTok || e.status === 401) return;
+        if (e.closed) return idle();   // another viewer was opened meanwhile
         return idle(errorBanner(e.message));
       }
       // the other version: a failure leaves this one shown alone, and says why
-      if (cmp && cmp.under) { try { RU = await fetchRender(cmp.under.id); } catch (e) { if (e.status === 401) return; underErr = e.message; } }
+      if (cmp && cmp.under) { try { RU = await fetchRender(cmp.under.id); } catch (e) { if (e.status === 401) return; if (e.closed) return idle(); underErr = e.message; } }
       const RUG = RU; RU = RU && RU.R;
       if (tok !== routeTok) return;
       const underCb = RU ? h('input', { type: 'checkbox', id: 'tv-under', checked: !!cmp.on, onchange: () => eng.setUnder(underCb.checked) }) : null;
@@ -1159,7 +1167,7 @@
       const eng = TVCanvas.create(canvas, R, { alive: () => tok === routeTok, onSelect: showSel, onHover: showHover, under: RU, underOn: !!(cmp && cmp.on),
         grid: RG.G, underGrid: RUG && RUG.G,
         // exact vertices for the snap (R7), a few at a time from the server's vertex file
-        vertices: async slots => (await api('GET', `drawings/${d.id}/vertices?tag=${encodeURIComponent(RG.tag || '')}&q=${slots.join(',')}`)).vertices,
+        vertices: async slots => (await api('GET', `drawings/${d.id}/vertices?v=${encodeURIComponent(R.header.parser)}&q=${slots.join(',')}`)).vertices,
         onSnapError: e => flash(t('tv_snap_failed') + ': ' + srvMsg(e.message), 'warn'),
         onCursor: w => { showCursor(w); cur = w; },
         // a measuring tool: the snap point when Snap is on (TV.snap: the exact true vertex, R7), else the cursor
@@ -1177,7 +1185,7 @@
         // the PNG export: each saved layer / block / selection measurement of this drawing -> its entities and badge point
         dxfMarks: ms => Promise.all(ms.filter(m => m.drawing_id === d.id && /^dxf_/.test(m.tool)).map(async m => {
           const handles = m.tool === 'dxf_selection' ? (await api('GET', `measurements/${m.id}/handles`)).handles : null;
-          const idx = TV.measurementIndices(R, m, handles);
+          const idx = TV.measurementIndices(R, m, handles, handles && eng.handleIndex());
           return { m, idx, at: idx.length ? TV.firstPoint(R, idx[0]) : null };
         })),
         eng: { canvas, toScreen: p => eng.toScreen(p[0], p[1]), toPage: (x, y) => eng.toPage(x, y), requestDraw: () => eng.requestDraw(), exportFrame: (whole, extra) => eng.exportFrame(whole, extra), pending: () => eng.pending(), discard: () => eng.discardClicks(),
@@ -1510,7 +1518,7 @@
       const key = r.handles_sha + '\n' + r.metric + '\n' + !!r.nested;
       if (handlesCache.has(key)) return handlesCache.get(key);
       const j = await call('handles', { ...q, row: r.id }, undefined, g);
-      const idx = TV.measurementIndices(R, { tool: 'dxf_selection', metric: r.metric, nested: !!r.nested }, j.handles);
+      const idx = TV.measurementIndices(R, { tool: 'dxf_selection', metric: r.metric, nested: !!r.nested }, j.handles, eng.handleIndex());
       if (handlesCache.size > 400) handlesCache.clear();
       handlesCache.set(key, idx);
       return idx;

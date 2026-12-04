@@ -398,6 +398,10 @@ assert.ok(ACI.every(c => /^#[0-9a-f]{6}$/.test(c)));
   const S = metric => hs(TV.measurementIndices(R, { tool: 'dxf_selection', metric }, ['C1', 'O1', 'I2']));
   assert.deepStrictEqual(S('open_length'), ['O1']); assert.deepStrictEqual(S('area'), ['C1']); assert.deepStrictEqual(S('count'), ['I2']);
   assert.deepStrictEqual(hs(TV.measurementIndices(R, { tool: 'manual', metric: 'length' })), [], 'a drawn shape: none');
+  // with the viewer's handle map: the same entities, in index order (review round 1)
+  { const map = new Map(); R.handles.forEach((h, i) => map.set(h, [...(map.get(h) || []), i]));
+    for (const mt of ['open_length', 'closed_perimeter', 'area', 'count']) for (const sel of [['C1', 'O1', 'I2'], ['I2', 'C1', 'NOPE'], []])
+      assert.deepStrictEqual(Array.from(TV.measurementIndices(R, { tool: 'dxf_selection', metric: mt }, sel, map)), Array.from(TV.measurementIndices(R, { tool: 'dxf_selection', metric: mt }, sel)), mt + ' via the map'); }
   // first drawn point, in world coordinates
   const c1 = R.handles.indexOf('C1');
   assert.deepStrictEqual(TV.firstPoint(R, c1), [0, 0]);

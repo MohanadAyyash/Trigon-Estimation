@@ -570,6 +570,24 @@ server.listen(0, async () => {
     await page.unroute('**/api/drawings/*/render');
     // the display file is fetched by the decode worker: its console (and the browser's 409 line) is the worker's, not the page's
     { const i = errors.findIndex(x => x.startsWith('Failed to load resource') && x.includes('409 (Conflict)')); if (i >= 0) errors.splice(i, 1); }
+    // review round 1: a display file the worker cannot decode is an error (no second try on the page), and leaving the
+    // page while the worker still loads stops it
+    {
+      let calls = 0;
+      await page.route('**/api/drawings/*/render', r => { calls++; return r.fulfill({ status: 200, contentType: 'application/octet-stream', body: Buffer.from('not a display file') }); });
+      await page.click(D + ' #tv-open');
+      await page.waitForSelector(D + ' #tv-error');
+      assert.ok((await page.textContent(D + ' #tv-error')).includes('invalid display file'), 'the decode error shown: ' + await page.textContent(D + ' #tv-error'));
+      assert.strictEqual(calls, 1, 'decoded once, in the worker: no fallback on the page');
+      await page.unroute('**/api/drawings/*/render');
+      await page.route('**/api/drawings/*/render', async r => { await new Promise(f => setTimeout(f, 1500)); await r.continue().catch(() => {}); });
+      await page.click(D + ' #tv-open');
+      await page.waitForFunction(() => window.__tvDecoders() === 1);
+      await page.click('#tab-info'); await page.waitForSelector('#tab-body-info');
+      assert.strictEqual(await page.evaluate(() => window.__tvDecoders()), 0, 'the worker is stopped when the page changes');
+      await page.unroute('**/api/drawings/*/render');
+      await page.click('#tab-drawings'); await page.waitForSelector(D + ' #dw-layers[data-units="mm"]');
+    }
     // final review item 10: a 500 from render, or a failure while the viewer is built: back to Open with the message
     await page.route('**/api/drawings/*/render', r => r.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ error: 'internal error' }) }));
     await page.click(D + ' #tv-open');

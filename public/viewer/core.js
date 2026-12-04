@@ -385,8 +385,9 @@ function previewBlocks(R, indices) {
 // takes open entities (kind 0), closed_perimeter and area closed ones (kind 1), count top-level insert markers (kind 2) and
 // with m.nested also nested ones (kind 5); an entity whose value for the metric is NaN (a hatch's perimeter, an area that
 // cannot be computed) is left out. dxf_layer: the entities of m.layer; dxf_blocks: the inserts of m.block on m.layer;
-// dxf_selection: the entities holding one of handles (GET /measurements/:id/handles). Any other tool: none.
-function measurementIndices(R, m, handles) {
+// dxf_selection: the entities holding one of handles (GET /measurements/:id/handles); byHandle (optional): handle -> its
+// entity indices (the viewer's map, so the n handles are not read again). Any other tool: none.
+function measurementIndices(R, m, handles, byHandle) {
   if (!METRICS[m.metric]) return new Uint32Array(0);
   const nested = !!m.nested, area = m.metric === 'area';
   let take;
@@ -397,6 +398,13 @@ function measurementIndices(R, m, handles) {
     if (m.tool === 'dxf_blocks' && bi < 0) return new Uint32Array(0);
     take = i => R.layer[i] === li && (bi < 0 || R.block[i] === bi);
   } else if (m.tool === 'dxf_selection') {
+    if (byHandle) {   // only the entities of those handles
+      const set = new Set();
+      for (const h of handles || []) for (const i of byHandle.get(h) || []) set.add(i);
+      const cand = Uint32Array.from(set).sort(), out = [];
+      for (const i of cand) { if (!metricTakes(R.kind[i], m.metric, nested)) continue; const v = area ? R.area[i] : R.len[i]; if (v === v) out.push(i); }
+      return Uint32Array.from(out);
+    }
     const hs = new Set(handles || []);
     take = i => hs.has(R.handle(i));
   } else return new Uint32Array(0);
