@@ -19,8 +19,9 @@
 // Snap (R7): TV.snap gives the nearest target from the display file; its exact coordinates come from opts.vertices(slots)
 // -> Promise<[[x, y], …]> (GET /drawings/:id/vertices), kept in a cache. Hovering asks for them at once (the marker sits on
 // the display point meanwhile); a tool click whose exact point is not known yet waits for it (later clicks queue behind
-// it; pending() -> that Promise, or null: tools.js finishes a shape after it). A failed request drops the click and calls
-// opts.onSnapError(error): never an approximate point in a saved shape.
+// it; pending() -> Promise<{ failed }> once they have run, or null: tools.js finishes, undoes or adds a hole after them,
+// and finishes nothing when one failed). A failed request drops the click and calls opts.onSnapError(error): never an
+// approximate point in a saved shape. discardClicks(): the queued clicks are dropped (a new shape).
 // Measuring tools (public/viewer/tools.js, batch 3 Task 6): setTool(true) gives the left button to the tool: a click calls
 // onClick(world point, event, snap) with snap = the snap point at the click (TV.snap, exact true vertex) when Snap is on,
 // a left drag calls onDrag(world start, world end, event); nothing is selected. onDraw(ctx, viewer) is called each frame
@@ -82,7 +83,7 @@ function create(canvas, R, opts) {
   const ctx = canvas.getContext('2d');
   // exact vertices (snap): slot -> [x, y]; slots on their way; queued tool clicks
   const vcache = new Map(), vflight = new Map(), vfailed = new Set();   // vfailed: slots whose request failed (hover does not ask again; a click does)
-  let clickChain = null, clickBusy = 0, idleWaiters = [];
+  let clickChain = null, clickBusy = 0, clickBatch = null, clickGen = 0, idleWaiters = [];
   const U = o.under || null, GU = U ? o.underGrid || TV.buildGrid(U) : null, underLayers = U ? Uint8Array.from(U.layers, l => l.off || l.frozen ? 0 : 1) : null;
   let underOn = !!(U && o.underOn);
 
@@ -330,17 +331,23 @@ function create(canvas, R, opts) {
     return Promise.all(waits);
   }
   // a tool click: the snap point at w (exact), else the click itself; queued behind earlier clicks still waiting
+  // clickBatch = { failed }: the clicks queued since none was waiting (failed: one was refused); discardClicks() drops the
+  // queued ones (a new shape: their generation is gone)
   function toolClick(w, e, t) {
-    const run = sp => { if (!dead && o.onClick) o.onClick(w, e, sp); };
+    const gen = clickGen, run = sp => { if (!dead && gen === clickGen && o.onClick) o.onClick(w, e, sp); };
     const sp = snapOn ? TV.snap(G, R, w[0], w[1], t, layerOn, exact) : null;
     if (!clickBusy && !(sp && sp.slots)) { run(sp); return; }
+    if (!clickBusy) clickBatch = { failed: false };
+    const batch = clickBatch;
     clickBusy++;
     clickChain = (clickChain || Promise.resolve()).then(async () => {
+      if (gen !== clickGen) return;
       let s2 = sp;
       if (sp && sp.slots) { await want(sp.slots); s2 = TV.snap(G, R, w[0], w[1], t, layerOn, exact); }
       if (s2 && s2.slots) throw new Error('exact vertex not available');
       run(s2);
-    }).catch(err => { if (o.onSnapError && !dead) o.onSnapError(err); }).finally(() => { if (--clickBusy === 0) clickChain = null; settle(); });
+    }).catch(err => { if (gen !== clickGen) return; batch.failed = true; if (o.onSnapError && !dead) o.onSnapError(err); })
+      .finally(() => { if (--clickBusy === 0) clickChain = null; settle(); });
   }
 
   function resize() {
@@ -487,7 +494,8 @@ function create(canvas, R, opts) {
     setSnap(on) { snapOn = !!on; moved = true; if (!snapOn) snapPt = null; schedule(); },
     // the snap marker's point ({ x, y, kind }: exact once its vertex has come; until then the display point)
     snapPoint: () => snapPt && { x: snapPt.x, y: snapPt.y, kind: snapPt.kind },
-    pending: () => clickBusy ? clickChain : null,
+    pending: () => { if (!clickBusy) return null; const b = clickBatch; return clickChain.then(() => b); },
+    discardClicks: () => { clickGen++; },
     whenIdle: () => new Promise(f => { idleWaiters.push(f); settle(); }),
     layerOn: i => layerOn[i] === 1,
     // a hidden layer leaves the selection (nothing invisible is ever linked)

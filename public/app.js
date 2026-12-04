@@ -1180,7 +1180,7 @@
           const idx = TV.measurementIndices(R, m, handles);
           return { m, idx, at: idx.length ? TV.firstPoint(R, idx[0]) : null };
         })),
-        eng: { canvas, toScreen: p => eng.toScreen(p[0], p[1]), toPage: (x, y) => eng.toPage(x, y), requestDraw: () => eng.requestDraw(), exportFrame: (whole, extra) => eng.exportFrame(whole, extra), pending: () => eng.pending(),
+        eng: { canvas, toScreen: p => eng.toScreen(p[0], p[1]), toPage: (x, y) => eng.toPage(x, y), requestDraw: () => eng.requestDraw(), exportFrame: (whole, extra) => eng.exportFrame(whole, extra), pending: () => eng.pending(), discard: () => eng.discardClicks(),
           setToolMode: on => { if (on) endCapture(); eng.setTool(on); if (on && !snapCb.checked) { snapCb.checked = true; eng.setSnap(true); } } } });
       barBox.replaceWith(mp.bar || '');
       infoBox.replaceWith(mp.info);
@@ -1893,7 +1893,7 @@
   // c: { d (with id), kind: 'dxf'|'pdf'|'image', unit (label of a drawing/page unit), editable, rows, savedOf(), refreshList(),
   //      alive(), cursor(), axisLock, dxfScale() (DXF), cals, units (PDF/image), tender (T), listed() (every measurement of the
   //      drawings shown, with its list number no: the PNG legend), dxfMarks(listed) -> Promise<[{ m, idx, at }]> (DXF),
-  //      eng: { canvas, toScreen(p), toPage(sx, sy), requestDraw(), setToolMode(on), exportFrame(whole, extra), pending() (DXF) } }
+  //      eng: { canvas, toScreen(p), toPage(sx, sy), requestDraw(), setToolMode(on), exportFrame(whole, extra), pending(), discard() (DXF) } }
   // -> { bar (null when read only), info, tools, draw(ctx), exportPng(whole), destroy() }
   function measurePanel(c) {
     const raster = c.kind !== 'dxf';
@@ -2065,7 +2065,7 @@
       real.focus();
     }
 
-    const tools = TVTools.create({ canvas: c.eng.canvas, toScreen: c.eng.toScreen, toPage: c.eng.toPage, requestDraw: c.eng.requestDraw, axisLock: !!c.axisLock, pending: c.eng.pending,
+    const tools = TVTools.create({ canvas: c.eng.canvas, toScreen: c.eng.toScreen, toPage: c.eng.toPage, requestDraw: c.eng.requestDraw, axisLock: !!c.axisLock, pending: c.eng.pending, discard: c.eng.discard,
       alive: c.alive, cursor: c.cursor, onFinish,
       onNote: (k, n) => say(k === 'same_point' ? t('tl_same_point') : k === 'drag' ? t('tl_drag_ignored') : t('tl_need_points', { n }), 'warn small'),
       overlay: () => ({

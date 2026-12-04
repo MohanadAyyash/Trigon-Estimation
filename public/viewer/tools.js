@@ -5,7 +5,9 @@
 //
 //   TVTools.create({ canvas, toScreen(p) -> [sx, sy] | null, toPage(sx, sy) -> p | null, requestDraw(), axisLock, alive(),
 //                    cursor() -> p | null, overlay() -> { saved, cals, region }, onChange(tools), onFinish(kind, data),
-//                    pending() -> Promise | null (a click still on its way: Enter and double-click finish after it) })
+//                    pending() -> Promise<{ failed }> | null (clicks still waiting for their exact point: finish, Enter,
+//                    double-click, Hole and Undo act after them, and not at all when one was refused), discard() (a new
+//                    shape: drop those clicks) })
 //   tools.drawSavedAt(ctx, toScreen, more) -> [{ id, no, colour }]: the saved measurements and calibrations alone (the
 //     screen's own drawing, no shape being drawn) through another projection, e.g. an offscreen export view (batch 4 Task 6);
 //     more: further saved entries after overlay().saved (an export's layer / block / selection measurements)
@@ -103,7 +105,9 @@ function create(o) {
   }
   const locked = (p, ev) => o.axisLock && (shift || (ev && ev.shiftKey)) && last() ? lock(p, last()) : p;
 
-  function clear() { ring = []; outer = null; holes = []; done = null; }
+  // a new shape: clicks still waiting for their exact point (canvas.js) are dropped
+  let shapeGen = 0;
+  function clear() { ring = []; outer = null; holes = []; done = null; shapeGen++; if (o.discard) o.discard(); }
   function setTool(t) { clear(); tool = t || null; changed(); }
   function pick(p, ev) {
     if (!tool || done || !p || dead) return false;
@@ -281,10 +285,14 @@ function create(o) {
   const onBlur = () => { shift = false; };
   function onDbl(e) { if (tool && !done) { e.preventDefault(); afterClicks(finish); } }
   // a click still waiting for its exact snap point (o.pending() -> Promise | null, canvas.js) is part of the shape: finish after it
+  // r.failed: one of them was refused (its point is not in the shape): nothing is finished, the user clicks it again.
+  // A new shape (setTool, cancel, clear) in the meantime: nothing happens.
   function afterClicks(fn) {
     const p = o.pending && o.pending();
-    if (!p) { fn(); return; }
-    p.then(() => { if (!dead && tool && !done) fn(); });
+    if (!p) return fn();
+    const g = shapeGen;
+    p.then(r => { if (!dead && g === shapeGen && !(r && r.failed)) fn(); });
+    return false;
   }
   window.addEventListener('keydown', onKey);
   window.addEventListener('keyup', onKey);
@@ -300,7 +308,9 @@ function create(o) {
   }
 
   const api = {
-    tool: () => tool, setTool, pick, drag, hole, undo, finish, cancel, geom, draw, drawSavedAt, destroy,
+    tool: () => tool, setTool, pick, drag, cancel, geom, draw, drawSavedAt, destroy,
+    // after the clicks still waiting for their exact point (synchronous when none is)
+    hole: () => afterClicks(hole), undo: () => { afterClicks(undo); }, finish: () => afterClicks(finish),
     // the shape stays drawn (frozen) while its form is open; clear() drops it and keeps the tool
     clear() { clear(); changed(); },
     isDone: () => !!done,

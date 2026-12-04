@@ -1820,6 +1820,41 @@ server.listen(0, async () => {
         await page.waitForSelector(D + ' #lk-form');
         assert.deepStrictEqual(await page.evaluate(() => window.__tvTools.geom()), { tool: 'polyline', pts: [A, B] }, 'the refused click left no point');
         await page.click('#lk-cancel');
+        // review round 1: a double-click whose click is refused does not finish the shape without that point
+        {
+          const n0 = errors.length, noForm = async what => { await page.waitForFunction(() => !window.__tvViewer.pending()); await frame(); assert.strictEqual(await page.$(D + ' #lk-form'), null, what); };
+          await page.route('**/api/drawings/*/vertices*', r => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'the drawing was read again since it was opened: open the viewer again' }) }));
+          await page.click('#tl-polyline'); await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+          { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }   // known
+          { const [sx, sy] = await at(...C); await page.mouse.move(sx - 2, sy + 3); await page.mouse.dblclick(sx - 2, sy + 3); }
+          await noForm('a refused last vertex: no form');
+          assert.strictEqual(await page.evaluate(() => window.__tvTools.geom()), null, 'only A in the shape');
+          await page.unroute('**/api/drawings/*/vertices*');
+          assert.ok(errors.splice(n0).every(x => x.includes('409 (Conflict)')), 'only the refused vertex requests are logged');
+          // Finish pressed while a click waits for its exact point: the form opens after it, with the point
+          await page.route('**/api/drawings/*/vertices*', async r => { await new Promise(f => setTimeout(f, 400)); await r.continue(); });
+          await page.click('#tl-polyline'); await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+          { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }
+          { const [sx, sy] = await at(...C); await page.mouse.click(sx - 2, sy + 3); }
+          assert.ok(await page.evaluate(() => !!window.__tvViewer.pending()), 'C waits for its exact vertex');
+          await page.click('#tl-finish');
+          await page.waitForSelector(D + ' #lk-form');
+          assert.deepStrictEqual(await page.evaluate(() => window.__tvTools.geom()), { tool: 'polyline', pts: [A, C] }, 'Finish waited for the exact C');
+          await page.click('#lk-cancel');
+          // another tool while a click waits: that click is dropped (it belonged to the old shape)
+          await page.click('#tv-close'); await openViewer();   // nothing known yet
+          await page.click('#tl-polyline'); await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+          { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }
+          assert.ok(await page.evaluate(() => !!window.__tvViewer.pending()), 'A waits for its exact vertex');
+          await page.click('#tl-line');
+          await page.waitForFunction(() => !window.__tvViewer.pending()); await frame();
+          assert.strictEqual(await page.evaluate(() => window.__tvTools.tool()), 'line');
+          { const [sx, sy] = await at(...B); await page.mouse.click(sx - 2, sy + 3); }
+          await page.waitForFunction(() => !window.__tvViewer.pending()); await frame();
+          assert.strictEqual(await page.$(D + ' #lk-form'), null, 'the old click did not become the line\'s first point');
+          await page.unroute('**/api/drawings/*/vertices*');
+          await page.keyboard.press('Escape');
+        }
         await page.click('#tv-close');
         db.prepare('DELETE FROM drawings WHERE id=?').run(gid);
       }
