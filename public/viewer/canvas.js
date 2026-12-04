@@ -81,7 +81,7 @@ function create(canvas, R, opts) {
   let front = document.createElement('canvas'), back = document.createElement('canvas'), frontView = null, pass = null, passView = null, passT0 = 0;
   const ctx = canvas.getContext('2d');
   // exact vertices (snap): slot -> [x, y]; slots on their way; queued tool clicks
-  const vcache = new Map(), vflight = new Map();
+  const vcache = new Map(), vflight = new Map(), vfailed = new Set();   // vfailed: slots whose request failed (hover does not ask again; a click does)
   let clickChain = null, clickBusy = 0, idleWaiters = [];
   const U = o.under || null, GU = U ? o.underGrid || TV.buildGrid(U) : null, underLayers = U ? Uint8Array.from(U.layers, l => l.off || l.frozen ? 0 : 1) : null;
   let underOn = !!(U && o.underOn);
@@ -279,7 +279,7 @@ function create(canvas, R, opts) {
       const w = mouse ? TV.toWorld(V, mouse[0], mouse[1]) : null;
       const h = w && !drag ? TV.hitTest(G, R, w[0], w[1], tol(CLICK_PX), layerOn) : -1;
       snapPt = w && snapOn && !drag ? TV.snap(G, R, w[0], w[1], tol(SNAP_PX), layerOn, exact) : null;
-      if (snapPt && snapPt.slots) want(snapPt.slots).catch(() => { /* the click asks again and says why */ });
+      if (snapPt && snapPt.slots && !snapPt.slots.some(q => vfailed.has(q))) want(snapPt.slots).catch(() => { /* the click asks again and says why */ });
       if (h !== hover) { hover = h; if (o.onHover) o.onHover(hover); }
     }
     if (hover >= 0 && layerOn[R.layer[hover]]) {
@@ -322,8 +322,8 @@ function create(canvas, R, opts) {
       const p = Promise.resolve().then(() => o.vertices(need)).then(list => {
         if (!Array.isArray(list) || list.length !== need.length) throw new Error('exact vertices: unexpected reply');
         if (vcache.size > VCACHE_MAX) vcache.clear();
-        need.forEach((q, j) => vcache.set(q, list[j]));
-      }).finally(() => { for (const q of need) vflight.delete(q); moved = true; schedule(); });   // the snap again, with them (idle after that frame)
+        need.forEach((q, j) => { vcache.set(q, list[j]); vfailed.delete(q); });
+      }, err => { for (const q of need) vfailed.add(q); throw err; }).finally(() => { for (const q of need) vflight.delete(q); moved = true; schedule(); });   // the snap again, with them (idle after that frame)
       for (const q of need) vflight.set(q, p);
       waits.push(p);
     }
