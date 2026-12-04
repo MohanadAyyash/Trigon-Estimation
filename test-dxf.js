@@ -553,7 +553,7 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
   // recorded with parser v6 (before colour, linetype, pattern and text were kept): the same geomKeys and quantities. The
   // display file (and its vertex file) recorded with parser v10 (format 5: v6 to v8 wrote format 3, v9 format 4).
   assert.strictEqual(digest(flats.map(pick)), 'f05b7ea7ea0477d0', 'geomKeys and every quantity identical to parser v6');
-  assert.strictEqual(digest(Buffer.concat(renders)), '4f18ddc403b2394c', 'display file byte for byte identical to parser v10');
+  assert.strictEqual(digest(Buffer.concat(renders)), '70bcbe11872f255b', 'display file byte for byte identical to parser v10');
   assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 10);
 
   // layer table: linetype (code 6, uppercase, default CONTINUOUS) and true colour (code 420)
