@@ -551,10 +551,10 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
   const flats = legacy.map(p => flatten(parseDxf(dxf(p))));
   const renders = legacy.map(p => { const d = parseDxf(dxf(p)), f = buildRenderFiles(d, flatten(d, { withSegs: true })); return Buffer.concat([f.render, f.vertices]); });
   // recorded with parser v6 (before colour, linetype, pattern and text were kept): the same geomKeys and quantities. The
-  // display file (and its vertex file) recorded with parser v9 (format 4: v6 to v8 wrote format 3).
+  // display file (and its vertex file) recorded with parser v10 (format 5: v6 to v8 wrote format 3, v9 format 4).
   assert.strictEqual(digest(flats.map(pick)), 'f05b7ea7ea0477d0', 'geomKeys and every quantity identical to parser v6');
-  assert.strictEqual(digest(Buffer.concat(renders)), '7afd8113d069862e', 'display file byte for byte identical to parser v9');
-  assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 9);
+  assert.strictEqual(digest(Buffer.concat(renders)), '4f18ddc403b2394c', 'display file byte for byte identical to parser v10');
+  assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 10);
 
   // layer table: linetype (code 6, uppercase, default CONTINUOUS) and true colour (code 420)
   const cd = parseDxf(dxf(colourDoc));
@@ -701,24 +701,24 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
 {
   const { buildRender, buildRenderFiles } = require('./lib/dxf/render.js');
   const zlib = require('zlib');
-  // tiny decoder of format 4 (the real one is the browser's): uint32 headerLen, JSON, pad 4, layer/start/count u32, kind u8,
-  // anchor u8, pad 4, block u32, pad 8, len/area f64, anc f64 × 2A, off i32 × 2n, pts f32 × 2P (the shared point pool,
-  // relative to each entity's own origin eo = anchor + q × off), vtx u8 × P, the handles joined by \n; and the vertex file
+  // tiny decoder of format 5 (the real one is the browser's): uint32 headerLen, JSON, pad 4, layer/start/count u32, kind u8,
+  // anchor u8, qexp i8, pad 4, block u32, pad 8, len/area f64, anc f64 × 2A, off i32 × 2n, pts f32 × 2P (the shared point pool,
+  // relative to each entity's own origin eo = anchor + 2^qexp × off), vtx u8 × P, the handles joined by \n; and the vertex file
   // (f64 × 2V: the exact world x, y of every vtx 1 point, entity by entity)
   const decode = (buf, vb) => {
     const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     const hl = dv.getUint32(0, true), header = JSON.parse(buf.subarray(4, 4 + hl).toString('utf8'));
     const pad = (o, m) => { const e = Math.ceil(o / m) * m; for (let k = o; k < e; k++) assert.strictEqual(buf[k], 0, 'padding byte ' + k + ' is 0'); return e; };
-    let o = pad(4 + hl, 4); const n = header.n, q = header.q;
+    let o = pad(4 + hl, 4); const n = header.n;
     const arr = (get, size, len = n) => { const a = []; for (let i = 0; i < len; i++) { a.push(get(o)); o += size; } return a; };
     const layer = arr(p => dv.getUint32(p, true), 4), start = arr(p => dv.getUint32(p, true), 4), count = arr(p => dv.getUint32(p, true), 4);
-    const kind = arr(p => dv.getUint8(p), 1), anchor = arr(p => dv.getUint8(p), 1); o = pad(o, 4);
+    const kind = arr(p => dv.getUint8(p), 1), anchor = arr(p => dv.getUint8(p), 1), qexp = arr(p => dv.getInt8(p), 1); o = pad(o, 4);
     const block = arr(p => dv.getUint32(p, true), 4); o = pad(o, 8);
     const len = arr(p => dv.getFloat64(p, true), 8), area = arr(p => dv.getFloat64(p, true), 8);
     const anc = arr(p => [dv.getFloat64(p, true), dv.getFloat64(p + 8, true)], 16, header.anchors), off = arr(p => [dv.getInt32(p, true), dv.getInt32(p + 4, true)], 8);
     assert.strictEqual(anchor[0] || 0, n ? 1 : 0, 'the first entity is an anchor');
     let a = -1;
-    const eo = off.map((d, i) => { if (anchor[i]) { a++; assert.deepStrictEqual(d, [0, 0], 'an anchor has no offset'); return anc[a]; } return [anc[a][0] + q * d[0], anc[a][1] + q * d[1]]; });
+    const eo = off.map((d, i) => { if (anchor[i]) { a++; assert.deepStrictEqual(d, [0, 0], 'an anchor has no offset'); return anc[a]; } const q = 2 ** qexp[i]; return [anc[a][0] + q * d[0], anc[a][1] + q * d[1]]; });
     assert.strictEqual(a + 1, header.anchors);
     const pts = [], vtx = [];
     for (let k = 0; k < header.pool; k++, o += 8) pts.push([dv.getFloat32(o, true), dv.getFloat32(o + 4, true)]);
@@ -740,7 +740,7 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     let s = 0;
     for (let i = 0; i < n; i++) for (let k = start[i]; k < start[i] + count[i]; k++) if (vtx[k]) {
       const w = [pts[k][0] + eo[i][0], pts[k][1] + eo[i][1]], ex = vx[s++];
-      for (const c of [0, 1]) assert.ok(Math.abs(w[c] - ex[c]) <= 1e-6 * Math.max(1, Math.abs(pts[k][c])) + q, 'vx ~ eo + pts');
+      for (const c of [0, 1]) assert.ok(Math.abs(w[c] - ex[c]) <= 1e-6 * Math.max(1, Math.abs(pts[k][c])) + 2 ** qexp[i], 'vx ~ eo + pts');
     }
     pts.forEach((p, k) => { if (Number.isNaN(p[0])) assert.strictEqual(vtx[k], 0, 'a path break is never a vertex'); });
     return { header, layer, start, count, kind, block, len, area, eo, pts, vtx, vx, X, P, V: Vf, n };
@@ -766,7 +766,7 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     const X = 500000, Y = 2700000;
     const { f, r } = render([...tables([layerRec('ROAD'), layerRec('OFF', -3)]), ...ents([...line('G1', 'ROAD', X, Y, X + 3, Y + 4), ...lwp('G2', sq(X + 10, Y + 20, 10), true, 'NEW')])]);
     assert.deepStrictEqual(r.header.origin, [X, Y]); assert.deepStrictEqual(r.header.bbox, [X, Y, X + 20, Y + 30]);
-    assert.strictEqual(r.header.version, 4);
+    assert.strictEqual(r.header.version, 5);
     assert.deepStrictEqual(r.eo, [[X, Y], [X + 10, Y + 20]], 'each entity\'s own bbox min');
     assert.strictEqual(r.len[0], 5); assert.strictEqual(r.kind[0], 0); assert.ok(Number.isNaN(r.area[0]), 'null area → NaN');
     r.P(0).forEach((p, k) => { near(p[0], [X, X + 3][k], 1e-3); near(p[1], [Y, Y + 4][k], 1e-3); });
@@ -803,7 +803,7 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     const m = render([...sec('BLOCKS', block('B0', [])), ...ents([...insert('I0', 'B0', 'MH'), [0, 'MTEXT'], [5, 'T'], [8, 'MH'], [10, 3], [20, 4], [1, 'NOTE']])]).r;
     assert.deepStrictEqual([m.V(0), m.V(1)], [[1], [1]]);
     // a stored display file of format 2 is rebuilt: the parser version (and with it the display file's ETag) moved on
-    assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 9);
+    assert.strictEqual(require('./lib/dxf/summary.js').PARSER_VERSION, 10);
     assert.deepStrictEqual(r.X(0), [[0, 0], [10, 0], [10, 10], [0, 10]], 'the exact coordinates of the vertices');
     // fix round 1 (R7): a long georeferenced entity keeps its exact vertices in vx
     const X0 = 500000000.1234, Y0 = 2700000000.5678, X1 = X0 + 100000.3, Y1 = Y0 + 50000.7;
@@ -1073,7 +1073,7 @@ assert.deepStrictEqual(stk2.warnings, []); assert.strictEqual(byL(stk2, 'MH').bl
     const c7 = await run(path.join(dir, 'c7.dxf'));
     assert.strictEqual(c7.ok, true);
     const cache7 = JSON.parse(require('zlib').gunzipSync(Buffer.from(c7.cache)).toString('utf8'));
-    assert.strictEqual(cache7.version, 9);
+    assert.strictEqual(cache7.version, 10);
     assert.deepStrictEqual(cache7.flat.map(e => [e.handle, e.color, e.linetype, e.pattern, e.text]), [['A1', 'aci:3', 'DASHED', null, null], ['T1', 'aci:3', 'CONTINUOUS', null, 'KERB TYPE A']]);
     assert.deepStrictEqual(cache7.flat.map(e => [e.gradient, e.tbox]), [[undefined, undefined], [undefined, [0, 0, 0, 0]]], 'v8: tbox on texts (gradient on hatches)');
     assert.deepStrictEqual(cache7.layers.find(l => l.name === 'KERB'), { name: 'KERB', color: 3, off: false, frozen: false, linetype: 'CONTINUOUS', rgb: null });

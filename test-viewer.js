@@ -44,7 +44,7 @@ assert.ok(ACI.every(c => /^#[0-9a-f]{6}$/.test(c)));
   const big = new ArrayBuffer(buf.length + 8);
   new Uint8Array(big, 8).set(buf);
   const R = TV.decodeRender(big, 8);
-  assert.strictEqual(R.n, 2); assert.strictEqual(R.version, 4);
+  assert.strictEqual(R.n, 2); assert.strictEqual(R.version, 5);
   assert.deepStrictEqual(R.handles, ['A', 'S']); assert.deepStrictEqual(ids(R.kind), [0, 1]); assert.deepStrictEqual(ids(R.count), [2, 4]);
   assert.ok(R.pts instanceof Float32Array && R.eo instanceof Float64Array && R.len instanceof Float64Array);
   assert.strictEqual(R.pts.buffer, big, 'pts is a view on the given buffer');
@@ -223,11 +223,11 @@ assert.ok(ACI.every(c => /^#[0-9a-f]{6}$/.test(c)));
     }
     for (const [a, b] of ends) { const r = TV.snap(GS, S, a + 1e-4, b, tol, onS); assert.strictEqual(r && r.kind, 'end', what + ': run end'); near(r.x, a, 1e-9); near(r.y, b, 1e-9); }
   }
-  // decoder: a format 3 file is refused by version; a truncated format 4 file by size
+  // decoder: a format 4 file is refused by version; a truncated format 5 file by size
   const d = parseDxf(dxf(ents([...line('A', 'K', 0, 0, 5, 0), ...lwp('S', sq(10, 0, 2), true, 'K')]))), buf = buildRender(d, flatten(d, { withSegs: true }));
-  const hl = buf.readUInt32LE(0), hdr = buf.subarray(4, 4 + hl).toString('utf8').replace('"version":4', '"version":3');
+  const hl = buf.readUInt32LE(0), hdr = buf.subarray(4, 4 + hl).toString('utf8').replace('"version":5', '"version":4');
   const v2 = Buffer.concat([buf.subarray(0, 4), Buffer.from(hdr, 'utf8'), buf.subarray(4 + hl)]);
-  assert.throws(() => TV.decodeRender(v2.buffer.slice(v2.byteOffset, v2.byteOffset + v2.length)), /invalid display file: version 3, expected 4/);
+  assert.throws(() => TV.decodeRender(v2.buffer.slice(v2.byteOffset, v2.byteOffset + v2.length)), /invalid display file: version 4, expected 5/);
   for (const cut of [1, 3, 8, 17]) {
     const tr = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length - cut);
     assert.throws(() => TV.decodeRender(tr), /invalid display file: size/, 'truncated by ' + cut);
@@ -257,10 +257,20 @@ assert.ok(ACI.every(c => /^#[0-9a-f]{6}$/.test(c)));
   let total = 0; for (let i = 0; i < R.n; i++) total += R.count[i];
   assert.ok(R.pts.length / 2 < total * 0.6, 'the pool holds fewer points than the entities: ' + R.pts.length / 2 + ' < ' + total);
   // own origins: within q / 2 of the true ones (the bbox min, the insert point)
-  assert.ok(R.header.q > 0 && R.header.q < 1e-4, 'q ' + R.header.q);
-  for (let i = 0; i < R.n; i++) {
-    const e = flat[i], o = e.kind === 'insert' ? e.ins : e.bbox;
-    near(R.eo[2 * i], o[0], R.header.q / 2, 'eo x ' + e.handle); near(R.eo[2 * i + 1], o[1], R.header.q / 2, 'eo y ' + e.handle);
+  const eoOk = (R, flat) => { for (let i = 0; i < R.n; i++) {
+    const e = flat[i], o = e.kind === 'insert' ? e.ins : e.bbox, own = e.kind === 'insert' ? 0 : Math.max(e.bbox[2] - e.bbox[0], e.bbox[3] - e.bbox[1]);
+    near(R.eo[2 * i], o[0], 1e-6 * own, 'eo x ' + e.handle); near(R.eo[2 * i + 1], o[1], 1e-6 * own, 'eo y ' + e.handle);
+  } };
+  eoOk(R, flat);
+  // review round 1: a stray entity at (0, 0) of a georeferenced drawing in mm does not coarsen the others' origins (format 4
+  // took one step for the whole drawing: up to 2 mm here)
+  {
+    const sd = parseDxf(dxf(ents([...line('Z0', 'K', 0, 0, 1, 1), ...line('G1', 'K', X, Y, X + 1234.5678, Y + 0.25), ...lwp('G2', [[X + 10.125, Y + 3.5], [X + 20.5, Y + 9.75], [X + 4, Y + 1]], true),
+      ...line('G3', 'K', X + 777.777, Y - 333.333, X + 777.778, Y - 333.332), ...line('Z1', 'K', 2, 2, 3, 3)])));
+    const sf = flatten(sd, { withSegs: true }), sb = buildRenderFiles(sd, sf), S = TV.decodeRender(sb.render.buffer, sb.render.byteOffset, sb.render.length);
+    eoOk(S, sf);
+    const g3 = S.handles.indexOf('G3');
+    assert.ok(Math.abs(S.eo[2 * g3] - sf[g3].bbox[0]) <= 1e-6 * 1e-3, 'a 1 µm line far from the stray one: its origin within 1e-6 of its size');
   }
   // the vertex file: one exact (x, y) per true vertex, entity by entity (shared runs counted for each); every slot is the
   // display point it belongs to, exactly

@@ -4,7 +4,8 @@
 //
 // Coordinates:
 //   world  = the drawing's own coordinates (drawing units); an entity's point k is eo[2i] + pts[2k] (Float64 math), within
-//            q / 2 (header.q) plus the Float32 rounding of pts of the true point; exact vertices come from the vertex file.
+//            1e-6 × the entity's extent (its stored origin step) plus the Float32 rounding of pts of the true point; exact
+//            vertices come from the vertex file.
 //   local  = world − origin (the header origin, the drawing's bbox min), Float64; the view, the grid and every distance
 //            work in local coordinates so screen math stays stable at georeferenced values (500,000 / 2,700,000 m).
 //   screen = (local x · scale + tx, −local y · scale + ty), CSS pixels.
@@ -15,7 +16,7 @@
 // Display data is approximate (Float32, arcs as chords): previewTotal is for display only, never a saved quantity.
 'use strict';
 (function () {
-const VERSION = 4;
+const VERSION = 5;
 const KIND_OPEN = 0, KIND_CLOSED = 1, KIND_INSERT = 2, KIND_DROPPED = 4, KIND_NESTED = 5;
 const LE = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
@@ -36,11 +37,11 @@ function decodeRaw(ab, byteOffset, byteLength) {
   try { header = JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(ab, base + 4, hl))); } catch (e) { throw bad('header'); }
   if (!header || header.version !== VERSION) throw bad('version ' + (header && header.version) + ', expected ' + VERSION);
   if (!Array.isArray(header.layers) || !Array.isArray(header.origin) || !Array.isArray(header.bbox)) throw bad('header fields');
-  const n = header.n, P = header.pool, A = header.anchors, HB = header.hbytes, q = header.q;
-  if (![n, P, A, HB].every(v => Number.isInteger(v) && v >= 0) || !(q > 0)) throw bad('header fields');
+  const n = header.n, P = header.pool, A = header.anchors, HB = header.hbytes;
+  if (![n, P, A, HB].every(v => Number.isInteger(v) && v >= 0)) throw bad('header fields');
   const up = (v, m) => Math.ceil(v / m) * m;
   const oIdx = up(4 + hl, 4);
-  const oKind = oIdx + 12 * n, oBlock = up(oKind + 2 * n, 4), oF64 = up(oBlock + 4 * n, 8);
+  const oKind = oIdx + 12 * n, oBlock = up(oKind + 3 * n, 4), oF64 = up(oBlock + 4 * n, 8);
   const oAnc = oF64 + 16 * n, oOff = oAnc + 16 * A, oPts = oOff + 8 * n, oVtx = oPts + 8 * P, oHnd = oVtx + P;
   if (oHnd + HB !== size) throw bad('size');
   const view = (T, off, len, get) => {
@@ -59,7 +60,7 @@ function decodeRaw(ab, byteOffset, byteLength) {
     len: view(Float64Array, oF64, n, f64), area: view(Float64Array, oF64 + 8 * n, n, f64),
     pts: view(Float32Array, oPts, 2 * P, f32), vtx: new Uint8Array(ab, base + oVtx, P),
   };
-  const anchor = new Uint8Array(ab, base + oKind + n, n), anc = view(Float64Array, oAnc, 2 * A, f64), off = view(Int32Array, oOff, 2 * n, i32);
+  const anchor = new Uint8Array(ab, base + oKind + n, n), qexp = new Int8Array(ab, base + oKind + 2 * n, n), anc = view(Float64Array, oAnc, 2 * A, f64), off = view(Int32Array, oOff, 2 * n, i32);
   // own origins; slots in the vertex file
   R.eo = new Float64Array(2 * n);
   R.vxs = new Uint32Array(n);
@@ -69,7 +70,7 @@ function decodeRaw(ab, byteOffset, byteLength) {
     const s = R.start[i], c = R.count[i];
     if (s + c > P) throw bad('entity ' + i + ' points out of range');
     if (anchor[i]) { if (++a >= A) throw bad('anchors'); ax = anc[2 * a]; ay = anc[2 * a + 1]; R.eo[2 * i] = ax; R.eo[2 * i + 1] = ay; }
-    else { R.eo[2 * i] = ax + q * off[2 * i]; R.eo[2 * i + 1] = ay + q * off[2 * i + 1]; }
+    else { const q = Math.pow(2, qexp[i]); R.eo[2 * i] = ax + q * off[2 * i]; R.eo[2 * i + 1] = ay + q * off[2 * i + 1]; }
     R.vxs[i] = V;
     for (let k = s, e = s + c; k < e; k++) V += R.vtx[k];
   }
