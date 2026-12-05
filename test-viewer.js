@@ -272,6 +272,13 @@ assert.ok(ACI.every(c => /^#[0-9a-f]{6}$/.test(c)));
     const g3 = S.handles.indexOf('G3');
     assert.ok(Math.abs(S.eo[2 * g3] - sf[g3].bbox[0]) <= 1e-6 * 1e-3, 'a 1 µm line far from the stray one: its origin within 1e-6 of its size');
   }
+  // near the anchor limit (NEAR = 1024 × the entity's extent; further ones are anchors): steps just under a power of two
+  {
+    const B0 = 500000000.3, list = [...line('N0', 'K', B0, 0, B0 + 1, 0)];
+    [2047.999, 1800.123, 1023.999, 1023.4, 1000.001, 767.77, 512.0001, 511.999].forEach((dd, j) => list.push(...line('N' + (j + 1), 'K', B0 + dd, dd / 3, B0 + dd + 1, dd / 3 + 0.5)));
+    const nd = parseDxf(dxf(ents(list))), nf = flatten(nd, { withSegs: true }), nb = buildRenderFiles(nd, nf), N = TV.decodeRender(nb.render.buffer, nb.render.byteOffset, nb.render.length);
+    eoOk(N, nf);
+  }
   // the vertex file: one exact (x, y) per true vertex, entity by entity (shared runs counted for each); every slot is the
   // display point it belongs to, exactly
   const ex = exactOf(f.vertices);

@@ -106,8 +106,12 @@ function create(o) {
   const locked = (p, ev) => o.axisLock && (shift || (ev && ev.shiftKey)) && last() ? lock(p, last()) : p;
 
   // a new shape: clicks still waiting for their exact point (canvas.js) are dropped
-  let shapeGen = 0;
-  function clear() { ring = []; outer = null; holes = []; done = null; shapeGen++; if (o.discard) o.discard(); }
+  // refused: the points of clicks of this shape whose exact point could not be read (not in the shape): a lasting note
+  // until Undo, a new shape, or a click near that point that is used
+  let shapeGen = 0, refused = [];
+  const REFUSED_PX = 10;
+  const nearPx = (a, b) => { const sa = S(a), sb = S(b); return !!(sa && sb) && Math.hypot(sa[0] - sb[0], sa[1] - sb[1]) <= REFUSED_PX; };
+  function clear() { ring = []; outer = null; holes = []; done = null; refused = []; shapeGen++; if (o.discard) o.discard(); }
   function setTool(t) { clear(); tool = t || null; changed(); }
   function pick(p, ev) {
     if (!tool || done || !p || dead) return false;
@@ -116,6 +120,7 @@ function create(o) {
     if (l && samePt(l, p)) return false;
     if (tool === 'count' && ring.some(q => samePt(q, p))) { if (o.onNote) o.onNote('same_point'); return false; }
     ring.push(p);
+    refused = refused.filter(q => !nearPx(q, p));
     changed();
     if (TWO[tool] && ring.length === 2) finish();
     return true;
@@ -138,6 +143,7 @@ function create(o) {
   }
   function undo() {
     if (done) return;
+    refused = [];
     if (ring.length) ring.pop();
     else if (outer) { if (holes.length) ring = holes.pop(); else { ring = outer; outer = null; } }   // back into the ring before Hole
     changed();
@@ -309,6 +315,9 @@ function create(o) {
 
   const api = {
     tool: () => tool, setTool, pick, drag, cancel, geom, draw, drawSavedAt, destroy,
+    // a click at p was not used (its exact point could not be read); refusedCount(): how many such clicks the shape has
+    refuse(p) { if (tool && !done && p) { refused.push([p[0], p[1]]); changed(); } },
+    refusedCount: () => refused.length,
     // after the clicks still waiting for their exact point (synchronous when none is)
     hole: () => afterClicks(hole), undo: () => { afterClicks(undo); }, finish: () => afterClicks(finish),
     // the shape stays drawn (frozen) while its form is open; clear() drops it and keeps the tool

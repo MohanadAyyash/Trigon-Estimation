@@ -1168,7 +1168,7 @@
         grid: RG.G, underGrid: RUG && RUG.G,
         // exact vertices for the snap (R7), a few at a time from the server's vertex file
         vertices: async slots => (await api('GET', `drawings/${d.id}/vertices?v=${encodeURIComponent(R.header.parser)}&q=${slots.join(',')}`)).vertices,
-        onSnapError: e => flash(t('tv_snap_failed') + ': ' + srvMsg(e.message), 'warn'),
+        onSnapError: (e, w) => { flash(t('tv_snap_failed') + ': ' + srvMsg(e.message), 'warn'); if (mp && w) mp.tools.refuse(w); },
         onCursor: w => { showCursor(w); cur = w; },
         // a measuring tool: the snap point when Snap is on (TV.snap: the exact true vertex, R7), else the cursor
         onClick: (w, e, snap) => { if (mp) mp.tools.pick(snap ? [snap.x, snap.y] : w, e); },
@@ -1909,6 +1909,9 @@
     const scaleEl = h('div', { id: 'tl-scale', class: 'small' });
     const valEl = h('span', { class: 'v num' }, '—'), whyEl = h('span', { id: 'tl-why', class: 'muted' }), extraEl = h('span', { class: 'muted small' });
     const previewEl = h('div', { id: 'tl-preview' }, h('strong', null, t('tl_preview') + ':'), valEl, whyEl, extraEl);
+    // a lasting note while clicks of this shape were not used (their exact point could not be read); also in its link form
+    const refusedNote = () => tools.refusedCount() ? h('p', { class: 'warn small tl-refused' }, t('tl_refused', { n: tools.refusedCount() })) : null;
+    const refusedEl = h('div', { id: 'tl-refused' });
     const warnEl = h('div', { id: 'tl-warn' }), msgEl = h('div', { id: 'tl-msg' }), vfBox = h('div'), calBox = h('div'), linkHost = h('div', { id: 'tl-link-host' });
     const say = (text, cls) => msgEl.replaceChildren(...(text ? [h('p', { class: cls || 'small' }, text)] : []));
 
@@ -1986,7 +1989,8 @@
     function openLink(g) {
       const other = document.querySelector('#tv-link-host #lk-cancel');   // the viewer's selection form: one link form at a time
       if (other) other.click();
-      linkHost.replaceChildren(linkForm({ drawing_id: c.d.id, tool: 'manual', geom: g, onSaved: async res => {
+      const note = refusedNote();
+      linkHost.replaceChildren(...(note ? [h('div', { id: 'lk-refused' }, note)] : []), linkForm({ drawing_id: c.d.id, tool: 'manual', geom: g, onSaved: async res => {
         linkHost.replaceChildren(); tools.clear();
         say(t('tl_saved', { qty: fmt2(res.qty), unit: res.qty_unit || '' }));
         try { await c.refreshList(); } catch (e) { fail(e); }
@@ -2082,6 +2086,7 @@
         region,
       }),
       onChange: () => {
+        refusedEl.replaceChildren(...[refusedNote()].filter(Boolean));
         if (tools.tool() !== 'calibrate') region = null;
         if (!tools.isDone()) { linkHost.replaceChildren(); calBox.replaceChildren(); }   // Esc, Cancel or another tool: the form goes with its shape
         showBar(); showPreview();
@@ -2142,7 +2147,7 @@
       } finally { cv.width = 0; cv.height = 0; }
     }
     showScale(); showBar(); showPreview();
-    return { bar, info: h('div', { class: 'tl-info' }, scaleEl, previewEl, warnEl, msgEl, vfBox, calBox, linkHost), tools, draw: ctx => tools.draw(ctx), exportPng, destroy: () => tools.destroy() };
+    return { bar, info: h('div', { class: 'tl-info' }, scaleEl, previewEl, refusedEl, warnEl, msgEl, vfBox, calBox, linkHost), tools, draw: ctx => tools.draw(ctx), exportPng, destroy: () => tools.destroy() };
   }
 
   // drawing-level warnings, one line per code with how many and the first few entity handles

@@ -21,7 +21,8 @@
 // the display point meanwhile); a tool click whose exact point is not known yet waits for it (later clicks queue behind
 // it; pending() -> Promise<{ failed }> once they have run, or null: tools.js finishes, undoes or adds a hole after them,
 // and finishes nothing when one failed). A failed request drops the click and calls opts.onSnapError(error): never an
-// approximate point in a saved shape. discardClicks(): the queued clicks are dropped (a new shape).
+// approximate point in a saved shape; onSnapError(error, world point of the click). discardClicks(): the queued clicks are
+// dropped and a new batch starts (a new shape).
 // Measuring tools (public/viewer/tools.js, batch 3 Task 6): setTool(true) gives the left button to the tool: a click calls
 // onClick(world point, event, snap) with snap = the snap point at the click (TV.snap, exact true vertex) when Snap is on,
 // a left drag calls onDrag(world start, world end, event); nothing is selected. onDraw(ctx, viewer) is called each frame
@@ -357,7 +358,7 @@ function create(canvas, R, opts) {
       if (sp && sp.slots) { await want(sp.slots); s2 = TV.snap(G, R, w[0], w[1], t, layerOn, exact); }
       if (s2 && s2.slots) throw new Error('exact vertex not available');
       run(s2);
-    }).catch(err => { if (gen !== clickGen) return; batch.failed = true; if (o.onSnapError && !dead) o.onSnapError(err); })
+    }).catch(err => { if (gen !== clickGen) return; batch.failed = true; if (o.onSnapError && !dead) o.onSnapError(err, w); })
       .finally(() => { if (--clickBusy === 0) clickChain = null; settle(); });
   }
 
@@ -506,7 +507,7 @@ function create(canvas, R, opts) {
     // the snap marker's point ({ x, y, kind }: exact once its vertex has come; until then the display point)
     snapPoint: () => snapPt && { x: snapPt.x, y: snapPt.y, kind: snapPt.kind },
     pending: () => { if (!clickBusy) return null; const b = clickBatch; return clickChain.then(() => b); },
-    discardClicks: () => { clickGen++; },
+    discardClicks: () => { clickGen++; clickBatch = { failed: false }; },   // a new batch: an old failure never stops the next shape
     whenIdle: () => new Promise(f => { idleWaiters.push(f); settle(); }),
     layerOn: i => layerOn[i] === 1,
     // a hidden layer leaves the selection (nothing invisible is ever linked)

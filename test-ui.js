@@ -1873,6 +1873,63 @@ server.listen(0, async () => {
           await page.unroute('**/api/drawings/*/vertices*');
           await page.keyboard.press('Escape');
         }
+        // follow-up: a refused click leaves a lasting note on the tool line and in the link form (Finish stays allowed)
+        {
+          const n0 = errors.length, refusedText = () => page.evaluate(() => (document.querySelector('#tl-refused') || {}).textContent || '');
+          let phase = 'ok', slowN = 0;   // refuse-slow: the first request refused after 300 ms, the others after 1.5 s
+          await page.route('**/api/drawings/*/vertices*', async r => {
+            if (phase === 'refuse') return r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'the drawing was read again since it was opened: open the viewer again' }) });
+            if (phase === 'refuse-slow') { await new Promise(f => setTimeout(f, slowN++ ? 1500 : 300)); return r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'the drawing was read again since it was opened: open the viewer again' }) }); }
+            if (phase === 'slow') await new Promise(f => setTimeout(f, 500));
+            return r.continue();
+          });
+          await page.click('#tv-close'); await openViewer();   // nothing known yet
+          await page.click('#tl-polyline'); await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+          { const [sx, sy] = await at(...C); await page.mouse.move(sx - 2, sy + 3); await frame(); await page.mouse.click(sx - 2, sy + 3); }
+          phase = 'refuse';
+          { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }
+          await page.waitForFunction(() => /Clicks not used in this shape: 1\b/.test((document.querySelector('#tl-refused') || {}).textContent || ''));
+          phase = 'ok';
+          { const [sx, sy] = await at(...B); await page.mouse.move(sx - 2, sy + 3); await frame(); await page.mouse.click(sx - 2, sy + 3); }
+          assert.ok((await refusedText()).includes('Clicks not used in this shape: 1'), 'the note stays after a later click');
+          await page.keyboard.press('Enter');
+          await page.waitForSelector(D + ' #lk-form');
+          assert.deepStrictEqual(await page.evaluate(() => window.__tvTools.geom()), { tool: 'polyline', pts: [C, B] }, 'finished without A');
+          assert.ok((await page.textContent(D + ' #lk-refused')).includes('Clicks not used in this shape: 1'), 'the link form shows the note');
+          await page.click('#lk-cancel');
+          assert.strictEqual(await refusedText(), '', 'a new shape: no note');
+          // a click near the refused point that is used clears the note
+          await page.click('#tl-polyline'); await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+          phase = 'refuse';
+          { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }
+          await page.waitForFunction(() => /Clicks not used/.test((document.querySelector('#tl-refused') || {}).textContent || ''));
+          phase = 'ok';
+          { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }
+          await page.waitForFunction(() => !window.__tvViewer.pending()); await frame();
+          assert.strictEqual(await refusedText(), '', 'A clicked again: no note');
+          // a refused click of the previous shape never stops Enter on the next one (the batch is renewed with the shape):
+          // A refused while B still waits; another shape C, A, Enter -> the form
+          await page.click('#tv-close'); await openViewer();
+          await page.click('#tl-polyline'); await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+          await page.evaluate(() => document.querySelector('#flash').replaceChildren());   // so the wait below sees this refusal
+          phase = 'refuse-slow';
+          { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }
+          { const [sx, sy] = await at(...B); await page.mouse.click(sx - 2, sy + 3); }
+          await page.waitForFunction(() => /exact point could not be read/.test((document.querySelector('#flash') || {}).textContent || ''));
+          phase = 'slow';
+          assert.ok(await page.evaluate(() => !!window.__tvViewer.pending()), 'B still waits');
+          await page.click('#tl-polyline'); await page.locator('#tv-canvas').scrollIntoViewIfNeeded();
+          { const [sx, sy] = await at(...C); await page.mouse.click(sx - 2, sy + 3); }
+          { const [sx, sy] = await at(...A); await page.mouse.click(sx + 3, sy - 2); }
+          await page.keyboard.press('Enter');
+          await page.waitForSelector(D + ' #lk-form');
+          assert.deepStrictEqual(await page.evaluate(() => window.__tvTools.geom()), { tool: 'polyline', pts: [C, A] }, 'the new shape finished');
+          assert.strictEqual(await page.$(D + ' #lk-refused'), null, 'no note: nothing of this shape was refused');
+          await page.click('#lk-cancel');
+          await page.unroute('**/api/drawings/*/vertices*');
+          assert.ok(errors.splice(n0).every(x => x.includes('409 (Conflict)')), 'only the refused vertex requests are logged');
+          await page.keyboard.press('Escape');
+        }
         await page.click('#tv-close');
         db.prepare('DELETE FROM drawings WHERE id=?').run(gid);
       }
